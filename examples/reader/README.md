@@ -44,12 +44,19 @@ matching wasm-bindgen CLI:
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.129
-# macOS: brew install llvm; Apple's system clang lacks the needed WASM backend.
+# macOS: brew install llvm
+# build-web finds llvm-ar on PATH or in standard Homebrew locations.
+# If your system clang lacks WASM support, also set:
 # export CC_wasm32_unknown_unknown="$(brew --prefix llvm)/bin/clang"
+# For nonstandard LLVM installations, set the archiver explicitly:
 # export AR_wasm32_unknown_unknown="$(brew --prefix llvm)/bin/llvm-ar"
 cargo build-web                         # optimized; --dev for faster builds
 python3 -m http.server 8080 --directory examples/reader/target/web
 ```
+
+On macOS, Apple's system archiver can silently drop WebAssembly object files.
+The build command selects LLVM's archiver unless an `AR` override is set, and
+rejects generated bindings with unresolved native imports from `env`.
 
 Open <http://localhost:8080>. Use Open, Back, previous/next, and text-size buttons;
 the focused canvas also accepts the desktop keys. Touch drag scrolls in continuous
