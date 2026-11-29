@@ -231,6 +231,7 @@ pub struct DocumentViewer {
     max_width_points: f32,
     dark_mode: bool,
     renderer: Renderer,
+    lightbox: Option<crate::lightbox::MediaLightbox>,
     pointer_position: Option<(f32, f32)>,
     page_wheel_accumulator: f32,
     hovered_link: Option<NavigationIdentity>,
@@ -296,6 +297,7 @@ impl DocumentViewer {
             max_width_points,
             dark_mode,
             renderer,
+            lightbox: None,
             pointer_position: None,
             page_wheel_accumulator: 0.0,
             hovered_link: None,
@@ -418,8 +420,73 @@ impl DocumentViewer {
     }
 
     pub fn cancel_pending_interaction(&mut self) {
+        self.selection_drag = None;
         self.overflow_pan = None;
         self.pending_link_activation = None;
+    }
+
+    /// Inspect the current transient media overlay without mutating its state.
+    pub fn lightbox(&self) -> Option<&crate::lightbox::MediaLightbox> {
+        self.lightbox.as_ref()
+    }
+
+    /// Open a resource with stable intrinsic dimensions. No document state is
+    /// moved into the overlay, so dismissal leaves selection and focus intact.
+    pub fn open_media(&mut self, resource: ImageRequest, intrinsic: (f32, f32)) -> bool {
+        if self.document.is_none() {
+            return false;
+        }
+        let Some(transform) = crate::lightbox::MediaTransform::new(
+            intrinsic,
+            (self.size.0 as f32, self.size.1 as f32),
+        ) else {
+            return false;
+        };
+        self.cancel_pending_interaction();
+        self.lightbox = Some(crate::lightbox::MediaLightbox {
+            resource,
+            transform,
+        });
+        self.request_redraw();
+        true
+    }
+
+    pub fn dismiss_media(&mut self) -> bool {
+        if self.lightbox.take().is_none() {
+            return false;
+        }
+        self.cancel_pending_interaction();
+        self.request_redraw();
+        true
+    }
+
+    /// Returns consumption, not whether the transform changed. Limit conditions
+    /// must never permit host navigation fallbacks.
+    pub fn pan_media(&mut self, delta: (f32, f32)) -> bool {
+        let Some(lightbox) = &mut self.lightbox else {
+            return false;
+        };
+        lightbox.transform.pan_by(delta);
+        self.request_redraw();
+        true
+    }
+
+    pub fn zoom_media(&mut self, factor: f32, focal: (f32, f32)) -> bool {
+        let Some(lightbox) = &mut self.lightbox else {
+            return false;
+        };
+        lightbox.transform.zoom_by(factor, focal);
+        self.request_redraw();
+        true
+    }
+
+    pub fn reset_media(&mut self) -> bool {
+        let Some(lightbox) = &mut self.lightbox else {
+            return false;
+        };
+        lightbox.transform.reset();
+        self.request_redraw();
+        true
     }
 
     pub fn visual_selection(&self) -> bool {
@@ -454,6 +521,21 @@ impl DocumentViewer {
     }
 
     fn dispatch(&mut self, action: Action) -> ActionResult {
+        if self.lightbox.is_some() {
+            match &action {
+                Action::Resize(_) | Action::Tick(_) | Action::SetReadingMode(_) => {}
+                Action::Back => {
+                    return ActionResult {
+                        value: self.dismiss_media(),
+                    };
+                }
+                Action::PointerMoved { position, .. } => {
+                    self.pointer_position = *position;
+                    return ActionResult { value: true };
+                }
+                _ => return ActionResult { value: true },
+            }
+        }
         let before_position = (
             self.reading_mode,
             self.scroll_y.to_bits(),
@@ -640,6 +722,7 @@ impl DocumentViewer {
     /// Replaces the displayed document while recovering a selection from its
     /// logical-text context where possible.
     pub fn replace_document(&mut self, result: Result<FlowDocument, String>) {
+        self.dismiss_media();
         self.overflow = HorizontalOverflowState::default();
         self.overflow_focus_fragment = None;
         self.overflow_pan = None;
@@ -747,6 +830,7 @@ impl DocumentViewer {
     }
 
     fn take_session(&mut self) -> ViewerSession {
+        self.dismiss_media();
         ViewerSession {
             document_name: std::mem::take(&mut self.document_name),
             document: self.document.take(),
@@ -827,6 +911,7 @@ impl DocumentViewer {
     }
 
     fn reset_session_state(&mut self) {
+        self.dismiss_media();
         self.overflow = HorizontalOverflowState::default();
         self.overflow_focus_fragment = None;
         self.overflow_pan = None;
@@ -1015,6 +1100,9 @@ impl DocumentViewer {
         }
         self.capture_anchor();
         self.size = size;
+        if let Some(lightbox) = &mut self.lightbox {
+            lightbox.transform.resize((size.0 as f32, size.1 as f32));
+        }
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         ActionResult { value: true }
@@ -1464,6 +1552,9 @@ impl DocumentViewer {
     /// Scroll a visible owner without changing focus (e.g. an accessibility
     /// scroll action). Returns true even when already at the requested limit.
     pub fn scroll_horizontal(&mut self, owner: OverflowOwner, delta: f32) -> bool {
+        if self.lightbox.is_some() {
+            return true;
+        }
         let Some(placement) = self
             .visible_horizontal_overflows()
             .into_iter()
@@ -1479,6 +1570,9 @@ impl DocumentViewer {
 
     /// Returns true when a focused viewport consumes the key, even at a limit.
     pub fn scroll_focused_horizontal(&mut self, delta: f32) -> bool {
+        if self.lightbox.is_some() {
+            return true;
+        }
         self.validate_overflow_focus();
         let placement = self
             .visible_horizontal_overflows()
@@ -1495,6 +1589,9 @@ impl DocumentViewer {
 
     /// Returns true when horizontal wheel input belongs to the hovered viewport.
     pub fn wheel_horizontal(&mut self, delta: f32) -> bool {
+        if self.lightbox.is_some() {
+            return true;
+        }
         let Some(placement) = self
             .pointer_position
             .and_then(|(x, y)| self.overflow_at(x, y))
@@ -1524,6 +1621,12 @@ impl DocumentViewer {
         let Some(mut pan) = self.overflow_pan.take() else {
             return false;
         };
+        if self.lightbox.is_some() {
+            let delta = (x - pan.previous.0, y - pan.previous.1);
+            pan.previous = (x, y);
+            self.overflow_pan = Some(pan);
+            return self.pan_media(delta);
+        }
         let dx = x - pan.origin.0;
         let dy = y - pan.origin.1;
         if pan.horizontal.is_none() && dx.hypot(dy) >= POINTER_DRAG_THRESHOLD {
@@ -2878,6 +2981,57 @@ mod tests {
         viewer.render(480, 320, 1.0).unwrap();
         viewer.take_effects();
         viewer
+    }
+
+    #[test]
+    fn media_modal_preserves_reading_state_and_consumes_input_at_limits() {
+        let mut viewer = viewer(&"paragraph of reading content.\n\n".repeat(100));
+        viewer.scroll_by(80.0);
+        let scroll = viewer.scroll_y;
+        let focus = viewer.focused.clone();
+        let selection = viewer.selection;
+        let revisions = viewer.revisions.position;
+        assert!(viewer.open_media(ImageRequest::new("image.png", None), (1000.0, 500.0)));
+        assert!(viewer.pan_media((100000.0, 100000.0)));
+        assert!(viewer.zoom_media(0.01, (200.0, 100.0)));
+        viewer.wheel(100.0);
+        viewer.scroll_by(100.0);
+        viewer.focus_adjacent(1, false);
+        viewer.pointer_button(
+            PointerButtonInput {
+                pressed: true,
+                click_count: 1,
+            },
+            Duration::ZERO,
+        );
+        viewer.pointer_button(
+            PointerButtonInput {
+                pressed: false,
+                click_count: 1,
+            },
+            Duration::ZERO,
+        );
+        assert!(viewer.wheel_horizontal(100.0));
+        assert_eq!(viewer.scroll_y, scroll);
+        assert_eq!(viewer.focused, focus);
+        assert_eq!(viewer.selection, selection);
+        assert_eq!(viewer.revisions.position, revisions);
+        assert!(viewer.dismiss_media());
+        assert!(!viewer.dismiss_media());
+        assert_eq!(viewer.scroll_y, scroll);
+    }
+
+    #[test]
+    fn media_overlay_is_not_saved_in_document_sessions() {
+        let mut viewer = viewer("first document");
+        assert!(viewer.open_media(ImageRequest::new("image.png", None), (100.0, 100.0)));
+        let saved = viewer.suspend_with_document("second", parse_document("second document"));
+        assert!(viewer.lightbox().is_none());
+        viewer.activate_session(saved);
+        assert!(viewer.lightbox().is_none());
+        assert!(viewer.open_media(ImageRequest::new("image.png", None), (100.0, 100.0)));
+        viewer.replace_document(Ok(parse_document("replacement")));
+        assert!(viewer.lightbox().is_none());
     }
 
     #[test]

@@ -21,6 +21,11 @@ macro_rules! viewing_operations {
 // dimensions, or intrinsic resource geometry.
 viewing_operations! {
     tick(now: Duration) -> ();
+    open_media(resource: flow_document::viewer::ImageRequest, intrinsic: (f32, f32)) -> bool;
+    dismiss_media() -> bool;
+    pan_media(delta: (f32, f32)) -> bool;
+    zoom_media(factor: f32, focal: (f32, f32)) -> bool;
+    reset_media() -> bool;
     cancel_pending_interaction() -> ();
     request_redraw() -> ();
     wheel(delta: f32) -> ();

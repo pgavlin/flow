@@ -8,6 +8,8 @@ pub use tracing as __tracing;
 pub mod cache_codec;
 pub mod formats;
 pub mod layout;
+#[cfg(feature = "render")]
+pub mod lightbox;
 pub mod model;
 pub mod navigation;
 pub mod pagination;
