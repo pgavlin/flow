@@ -5,6 +5,9 @@
 //! Application UI and platform lifecycle remain outside the engine.
 
 pub use crate::render::{FontResource, ImagePixels, ImageRequest};
+mod media;
+#[cfg(test)]
+mod media_tests;
 
 use crate::overflow::{HorizontalOverflowPlacement, HorizontalOverflowState, OverflowOwner};
 use crate::{
@@ -232,6 +235,8 @@ pub struct DocumentViewer {
     dark_mode: bool,
     renderer: Renderer,
     lightbox: Option<crate::lightbox::MediaLightbox>,
+    media_menu: Option<crate::lightbox::MediaMenu>,
+    media_press: Option<(f32, f32)>,
     pointer_position: Option<(f32, f32)>,
     page_wheel_accumulator: f32,
     hovered_link: Option<NavigationIdentity>,
@@ -298,6 +303,8 @@ impl DocumentViewer {
             dark_mode,
             renderer,
             lightbox: None,
+            media_menu: None,
+            media_press: None,
             pointer_position: None,
             page_wheel_accumulator: 0.0,
             hovered_link: None,
@@ -420,6 +427,7 @@ impl DocumentViewer {
     }
 
     pub fn cancel_pending_interaction(&mut self) {
+        self.media_press = None;
         self.selection_drag = None;
         self.overflow_pan = None;
         self.pending_link_activation = None;
@@ -443,16 +451,32 @@ impl DocumentViewer {
             return false;
         };
         self.cancel_pending_interaction();
+        self.media_menu = None;
+        let pixels = self.renderer.media_pixels(&resource);
+        let mut upgrade = resource.clone();
+        let ratio = (2048.0 / intrinsic.0.max(intrinsic.1)).min(1.0);
+        upgrade.desired_width = Some((intrinsic.0 * ratio).round().max(1.0) as u32);
+        upgrade.desired_height = Some((intrinsic.1 * ratio).round().max(1.0) as u32);
+        if pixels.as_ref().is_none_or(|p| {
+            p.width() < upgrade.desired_width.unwrap()
+                || p.height() < upgrade.desired_height.unwrap()
+        }) {
+            self.effects.push(ViewerEffect::RequestImagePixels(upgrade));
+        }
         self.lightbox = Some(crate::lightbox::MediaLightbox {
             resource,
             transform,
+            pixels,
+            focus: 0,
         });
         self.request_redraw();
         true
     }
 
     pub fn dismiss_media(&mut self) -> bool {
-        if self.lightbox.take().is_none() {
+        let had_menu = self.media_menu.take().is_some();
+        self.media_press = None;
+        if self.lightbox.take().is_none() && !had_menu {
             return false;
         }
         self.cancel_pending_interaction();
@@ -521,15 +545,31 @@ impl DocumentViewer {
     }
 
     fn dispatch(&mut self, action: Action) -> ActionResult {
-        if self.lightbox.is_some() {
+        if self.has_overlay() {
             match &action {
                 Action::Resize(_) | Action::Tick(_) | Action::SetReadingMode(_) => {}
+                Action::PointerButton { input, .. } => {
+                    if input.pressed {
+                        self.media_press = self.pointer_position;
+                    } else if let Some(start) = self.media_press.take()
+                        && let Some(p) = self.pointer_position
+                        && (p.0 - start.0).hypot(p.1 - start.1) < POINTER_DRAG_THRESHOLD
+                    {
+                        self.primary_tap(p);
+                    }
+                    return ActionResult { value: true };
+                }
                 Action::Back => {
                     return ActionResult {
                         value: self.dismiss_media(),
                     };
                 }
                 Action::PointerMoved { position, .. } => {
+                    if let (Some(old), Some(new)) = (self.pointer_position, *position)
+                        && self.media_press.is_some_and(|p| p.1 >= 44.0)
+                    {
+                        self.pan_media((new.0 - old.0, new.1 - old.1));
+                    }
                     self.pointer_position = *position;
                     return ActionResult { value: true };
                 }
@@ -1552,7 +1592,7 @@ impl DocumentViewer {
     /// Scroll a visible owner without changing focus (e.g. an accessibility
     /// scroll action). Returns true even when already at the requested limit.
     pub fn scroll_horizontal(&mut self, owner: OverflowOwner, delta: f32) -> bool {
-        if self.lightbox.is_some() {
+        if self.has_overlay() {
             return true;
         }
         let Some(placement) = self
@@ -1570,7 +1610,7 @@ impl DocumentViewer {
 
     /// Returns true when a focused viewport consumes the key, even at a limit.
     pub fn scroll_focused_horizontal(&mut self, delta: f32) -> bool {
-        if self.lightbox.is_some() {
+        if self.has_overlay() {
             return true;
         }
         self.validate_overflow_focus();
@@ -1589,7 +1629,7 @@ impl DocumentViewer {
 
     /// Returns true when horizontal wheel input belongs to the hovered viewport.
     pub fn wheel_horizontal(&mut self, delta: f32) -> bool {
-        if self.lightbox.is_some() {
+        if self.has_overlay() {
             return true;
         }
         let Some(placement) = self
@@ -1618,6 +1658,9 @@ impl DocumentViewer {
     /// limits and after leaving the viewport; hosts must not turn pages then.
     /// Vertical pans retain the host's existing document-navigation behavior.
     pub fn pan_to(&mut self, x: f32, y: f32) -> bool {
+        if self.media_menu.is_some() {
+            return true;
+        }
         let Some(mut pan) = self.overflow_pan.take() else {
             return false;
         };
@@ -2011,6 +2054,17 @@ impl DocumentViewer {
     }
 
     fn reduce_activate_focused(&mut self) -> ActionResult {
+        if let Some(target) = self
+            .focused
+            .as_ref()
+            .and_then(|id| self.navigation.target(id))
+            && target.flow_destination().is_none()
+            && let Some((request, size)) = target.flow_node().and_then(|id| self.media_for_node(id))
+        {
+            return ActionResult {
+                value: self.open_media(request, size),
+            };
+        }
         let activation = self
             .focused
             .as_ref()
@@ -2153,7 +2207,16 @@ impl DocumentViewer {
         height: u32,
         scale: f32,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(scale.is_finite() && scale > 0.0, "invalid render scale");
+        if let Some(lightbox) = &mut self.lightbox {
+            lightbox.transform.resize((width as f32, height as f32));
+        }
         self.size = (width, height);
+        if self.lightbox.is_some() {
+            self.paint_media(surface, scale);
+            self.collect_image_requests();
+            return Ok(());
+        }
         self.renderer.set_font_size(self.font_size_points);
         if let Some(error) = self.document_error.clone() {
             self.content_height = height as f32;
@@ -2244,6 +2307,7 @@ impl DocumentViewer {
             self.renderer
                 .paint_error_into(surface, "document is empty", width, height, scale)?;
         }
+        self.paint_media(surface, scale);
         self.collect_image_requests();
         Ok(())
     }
@@ -2254,8 +2318,25 @@ impl DocumentViewer {
 
     fn reduce_pointer_button(&mut self, input: PointerButtonInput, now: Duration) -> ActionResult {
         if input.pressed {
+            self.media_press = self
+                .pointer_position
+                .filter(|(x, y)| self.image_node_at(*x, *y).is_some());
+            if self.media_press.is_some()
+                && self
+                    .pointer_position
+                    .is_some_and(|(x, y)| self.navigation_target_at_pointer(x, y).is_none())
+            {
+                return ActionResult { value: true };
+            }
             self.begin_pointer_selection(input.click_count);
         } else {
+            if let Some(start) = self.media_press.take()
+                && let Some(end) = self.pointer_position
+                && (end.0 - start.0).hypot(end.1 - start.1) < POINTER_DRAG_THRESHOLD
+                && self.primary_tap(end)
+            {
+                return ActionResult { value: true };
+            }
             self.finish_pointer_selection(now);
         }
         ActionResult { value: true }
@@ -2495,6 +2576,9 @@ impl DocumentViewer {
     /// or generated action. Platform tap zones use this to give content
     /// activation precedence over page turns.
     pub fn has_activation_at(&self, pointer_x: f32, pointer_y: f32) -> bool {
+        if self.has_overlay() || self.image_node_at(pointer_x, pointer_y).is_some() {
+            return true;
+        }
         self.navigation_target_at_pointer(pointer_x, pointer_y)
             .is_some_and(|target| {
                 target.generated_action().is_some() || target.flow_destination().is_some()

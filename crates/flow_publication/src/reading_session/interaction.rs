@@ -23,6 +23,9 @@ viewing_operations! {
     tick(now: Duration) -> ();
     open_media(resource: flow_document::viewer::ImageRequest, intrinsic: (f32, f32)) -> bool;
     dismiss_media() -> bool;
+    context_menu(point: Option<(f32, f32)>) -> bool;
+    primary_tap(point: (f32, f32)) -> bool;
+    overlay_key(key: flow_document::lightbox::OverlayKey) -> bool;
     pan_media(delta: (f32, f32)) -> bool;
     zoom_media(factor: f32, focal: (f32, f32)) -> bool;
     reset_media() -> bool;

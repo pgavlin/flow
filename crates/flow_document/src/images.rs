@@ -526,6 +526,26 @@ impl ImageCache {
         None
     }
 
+    /// Best retained variant without creating a zoom-sized allocation.
+    pub(crate) fn media_pixels(&mut self, key: &str) -> Option<Arc<ImagePixels>> {
+        let image = self.images.get_mut(key)?;
+        self.use_clock = self.use_clock.wrapping_add(1);
+        image.last_source_use = self.use_clock;
+        let id = image.id;
+        let mut best = image.pixels.clone();
+        for ((resource, _, _), pixels) in self.scaled_images.iter() {
+            if *resource == id
+                && best.as_ref().is_none_or(|old| {
+                    pixels.width() as u64 * pixels.height() as u64
+                        > old.width() as u64 * old.height() as u64
+                })
+            {
+                best = Some(Arc::clone(pixels));
+            }
+        }
+        best
+    }
+
     #[cfg(test)]
     pub fn pixels(&mut self, key: &str) -> Option<Arc<ImagePixels>> {
         let dimensions = self.images.get(key)?.dimensions?;

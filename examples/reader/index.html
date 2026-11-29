@@ -30,6 +30,8 @@
 </nav>
 <main><canvas id="reader" tabindex="0" aria-label="Rendered document; P toggles pagination, arrow keys change pages or documents, Page Up and Page Down scroll or turn pages"></canvas></main>
 <script type="module">
+  // Context gestures are handled by the portable viewer, not the browser menu.
+  document.querySelector('#reader').addEventListener('contextmenu', event => event.preventDefault());
   import init, { command, open_file, open_response, url_request } from './pkg/flow_demo_reader.js';
   const status = document.querySelector('#status');
   const file = document.querySelector('#file');

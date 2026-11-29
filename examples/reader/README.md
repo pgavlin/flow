@@ -56,7 +56,14 @@ the focused canvas also accepts the desktop keys. Touch drag scrolls in continuo
 mode; a horizontal or vertical swipe turns one page in paginated mode. Horizontal
 swipes starting in a wide table/code block scroll that content instead, even at
 its limits. Split fragments share their horizontal offset across pages. Tap follows
-links. Use the URL field to fetch a web location; cross-origin servers must allow
+links. Unlinked images open a modal lightbox. For linked images, right-click,
+long-press, two-finger tap, or use the context-menu key/Shift+F10 on the focused
+image and choose **Expand image**; ordinary activation still follows the link.
+In the lightbox, drag to pan and use wheel/pinch to zoom about the pointer or
+gesture center. Tab cycles Close, Zoom in, Zoom out, and Fit; Enter/Space activates
+the focused control. Arrow keys pan, +/− zoom, 0 resets to fit, and Escape closes.
+The document's selection, reading position, and wide-content offsets are retained.
+Use the URL field to fetch a web location; cross-origin servers must allow
 CORS. JavaScript streams a bounded response into WASM with its final URL and
 Content-Type. Selected local files are never uploaded to a server. Serve over
 HTTP(S), not `file:`. No cross-origin-isolation headers needed.

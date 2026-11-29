@@ -401,6 +401,48 @@ impl Renderer {
         self.images.borrow_mut().take_metadata_requests()
     }
 
+    pub(crate) fn overlay_label<T: PaintTarget>(
+        &self,
+        surface: &mut T,
+        label: &str,
+        position: (f32, f32),
+        scale: f32,
+        color: [u8; 3],
+    ) {
+        let style = TextStyle {
+            family: FontFamily::Proportional,
+            size: 14.0,
+            weight: FontWeight::Normal,
+            italic: false,
+            strikethrough: false,
+            link: false,
+            initial_letter: None,
+            baseline_shift: 0.0,
+            letter_spacing: 0.0,
+            bidi: Default::default(),
+            bidi_boundary: None,
+            shape_direction: crate::model::flow::BaseDirection::Auto,
+        };
+        self.fonts
+            .borrow_mut()
+            .draw(surface, label, &style, position, scale, color);
+    }
+
+    pub(crate) fn media_request(&self, url: &str, base: Option<&str>) -> ImageRequest {
+        self.images.borrow().request(url, base)
+    }
+
+    pub(crate) fn media_dimensions(&self, request: &ImageRequest) -> Option<(f32, f32)> {
+        self.images
+            .borrow_mut()
+            .measure(&request.url, request.resource_base.as_deref())
+            .map(|m| (m.width, m.height))
+    }
+
+    pub(crate) fn media_pixels(&self, request: &ImageRequest) -> Option<Arc<ImagePixels>> {
+        self.images.borrow_mut().media_pixels(&request.key())
+    }
+
     pub(crate) fn take_image_pixel_requests(&self) -> Vec<ImageRequest> {
         self.images.borrow_mut().take_pixel_requests()
     }

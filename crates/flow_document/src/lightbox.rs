@@ -6,10 +6,12 @@
 use crate::viewer::ImageRequest;
 
 /// Retained overlay state. Pixel upgrades do not change intrinsic geometry.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MediaLightbox {
     pub(crate) resource: ImageRequest,
     pub(crate) transform: MediaTransform,
+    pub(crate) pixels: Option<std::sync::Arc<crate::images::ImagePixels>>,
+    pub(crate) focus: usize,
 }
 
 impl MediaLightbox {
@@ -20,6 +22,30 @@ impl MediaLightbox {
     pub fn transform(&self) -> &MediaTransform {
         &self.transform
     }
+}
+
+/// Normalized keyboard input for transient viewer UI.
+#[derive(Clone, Copy, Debug)]
+pub enum OverlayKey {
+    Escape,
+    Tab { reverse: bool },
+    Activate,
+    Left,
+    Right,
+    Up,
+    Down,
+    ZoomIn,
+    ZoomOut,
+    Reset,
+}
+
+#[derive(Clone)]
+pub(crate) struct MediaMenu {
+    pub resource: ImageRequest,
+    pub intrinsic: (f32, f32),
+    pub position: (f32, f32),
+    pub destination: Option<crate::model::flow::Destination>,
+    pub focus: usize,
 }
 
 /// Maximum magnification relative to fit, independent of image decode budgets.

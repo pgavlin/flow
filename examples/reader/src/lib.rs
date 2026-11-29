@@ -6,6 +6,7 @@
 )]
 mod backend;
 mod book;
+mod gestures;
 mod paging;
 mod telemetry;
 #[cfg(target_arch = "wasm32")]
@@ -27,8 +28,8 @@ use std::{num::NonZeroU32, rc::Rc, sync::Arc};
 use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition},
-    event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent},
+    dpi::LogicalSize,
+    event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{Window, WindowId},
@@ -80,7 +81,9 @@ struct App {
     fonts: Vec<FontResource>,
     started: Instant,
     modifiers: ModifiersState,
-    touch: Option<(u64, PhysicalPosition<f64>, PhysicalPosition<f64>)>,
+    touches: gestures::Touches,
+    touch_position: Option<(f32, f32)>,
+    mouse_position: Option<(f32, f32)>,
     poll_again: bool,
     paging: paging::Paging,
     last_error: Option<String>,
@@ -114,7 +117,9 @@ pub fn run() -> Result<()> {
         fonts: demo_fonts(),
         started: Instant::now(),
         modifiers: ModifiersState::empty(),
-        touch: None,
+        touches: Default::default(),
+        touch_position: None,
+        mouse_position: None,
         poll_again: false,
         paging: paging::Paging::default(),
         last_error: None,
@@ -548,6 +553,38 @@ impl App {
             .as_ref()
             .is_some_and(|session| session.settings().reading_mode == ReadingMode::Paginated);
         if let Some(session) = &mut self.session {
+            use flow_publication::document::lightbox::OverlayKey;
+            let overlay_key = match key {
+                Key::Named(NamedKey::Escape) => Some(OverlayKey::Escape),
+                Key::Named(NamedKey::Tab) => Some(OverlayKey::Tab {
+                    reverse: self.modifiers.shift_key(),
+                }),
+                Key::Named(NamedKey::Enter | NamedKey::Space) => Some(OverlayKey::Activate),
+                Key::Named(NamedKey::ArrowLeft) => Some(OverlayKey::Left),
+                Key::Named(NamedKey::ArrowRight) => Some(OverlayKey::Right),
+                Key::Named(NamedKey::ArrowUp) => Some(OverlayKey::Up),
+                Key::Named(NamedKey::ArrowDown) => Some(OverlayKey::Down),
+                Key::Character(v) if matches!(v.as_str(), "+" | "=") => Some(OverlayKey::ZoomIn),
+                Key::Character(v) if v.as_str() == "-" => Some(OverlayKey::ZoomOut),
+                Key::Character(v) if v.as_str() == "0" => Some(OverlayKey::Reset),
+                _ => None,
+            };
+            if session.viewer().has_overlay() {
+                if let Some(key) = overlay_key {
+                    session.overlay_key(key);
+                }
+                return self.pump();
+            }
+            if *key == Key::Named(NamedKey::ContextMenu)
+                || (*key == Key::Named(NamedKey::F10) && self.modifiers.shift_key())
+            {
+                session.context_menu(None);
+                return self.pump();
+            }
+            if *key == Key::Named(NamedKey::Enter) {
+                session.activate_focused();
+                return self.pump();
+            }
             match key {
                 Key::Named(NamedKey::Tab) => {
                     session.focus_adjacent(if self.modifiers.shift_key() { -1 } else { 1 }, false);
@@ -777,6 +814,8 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
                 WindowEvent::Focused(false) => {
+                    self.touches.cancel();
+                    self.touch_position = None;
                     if let Some(session) = &mut self.session {
                         session.cancel_pending_interaction();
                     }
@@ -791,6 +830,19 @@ impl ApplicationHandler<Event> for App {
                     let now = self.started.elapsed();
                     if let Some(session) = &mut self.session {
                         match event {
+                            WindowEvent::PinchGesture { delta, .. } => {
+                                if delta.is_finite() {
+                                    let focal = self.mouse_position.unwrap_or((
+                                        session.viewer().viewport_size().0 as f32 * 0.5,
+                                        session.viewer().viewport_size().1 as f32 * 0.5,
+                                    ));
+                                    session
+                                        .zoom_media((delta as f32).exp().clamp(0.1, 10.0), focal);
+                                }
+                            }
+                            WindowEvent::PanGesture { delta, .. } => {
+                                session.pan_media((delta.x / scale as f32, delta.y / scale as f32));
+                            }
                             WindowEvent::MouseWheel { delta, .. } => {
                                 let (x, y) = match delta {
                                     MouseScrollDelta::LineDelta(x, y) => (-x * 44.0, -y * 44.0),
@@ -798,16 +850,34 @@ impl ApplicationHandler<Event> for App {
                                         ((-position.x / scale) as f32, (-position.y / scale) as f32)
                                     }
                                 };
-                                if x.abs() > y.abs() && session.wheel_horizontal(x) {
+                                if session.viewer().has_overlay() {
+                                    let focal = self.mouse_position.unwrap_or((
+                                        session.viewer().viewport_size().0 as f32 * 0.5,
+                                        session.viewer().viewport_size().1 as f32 * 0.5,
+                                    ));
+                                    session.zoom_media((-y * 0.01).exp().clamp(0.1, 10.0), focal);
+                                    self.paging.cancel_tail();
+                                } else if x.abs() > y.abs() && session.wheel_horizontal(x) {
                                     self.paging.cancel_tail();
                                 } else {
                                     self.paging.wheel(session, y)?;
                                 }
                             }
-                            WindowEvent::CursorMoved { position, .. } => session.pointer_moved(
-                                Some(((position.x / scale) as f32, (position.y / scale) as f32)),
-                                now,
-                            ),
+                            WindowEvent::CursorMoved { position, .. } => {
+                                self.mouse_position = Some((
+                                    (position.x / scale) as f32,
+                                    (position.y / scale) as f32,
+                                ));
+                                session.pointer_moved(self.mouse_position, now);
+                            }
+                            WindowEvent::MouseInput {
+                                state: ElementState::Pressed,
+                                button: MouseButton::Right,
+                                ..
+                            } => {
+                                self.paging.cancel_tail();
+                                session.context_menu(self.mouse_position);
+                            }
                             WindowEvent::CursorLeft { .. } => session.pointer_moved(None, now),
                             WindowEvent::MouseInput {
                                 state,
@@ -825,93 +895,93 @@ impl ApplicationHandler<Event> for App {
                                     now,
                                 );
                             }
-                            WindowEvent::Touch(touch) => match touch.phase {
-                                TouchPhase::Started => {
-                                    session.begin_pan(
-                                        (touch.location.x / scale) as f32,
-                                        (touch.location.y / scale) as f32,
-                                    );
-                                    self.touch = Some((touch.id, touch.location, touch.location))
-                                }
-                                TouchPhase::Moved => {
-                                    if let Some((id, _, last)) = &mut self.touch
-                                        && *id == touch.id
-                                    {
-                                        let captured = session.pan_to(
-                                            (touch.location.x / scale) as f32,
-                                            (touch.location.y / scale) as f32,
-                                        );
-                                        if !captured
-                                            && session.viewer().pan_axis()
-                                                == Some(PanAxis::Vertical)
-                                            && session.settings().reading_mode
-                                                == ReadingMode::Continuous
-                                        {
-                                            session.scroll_by(
-                                                ((last.y - touch.location.y) / scale) as f32,
-                                            );
+                            WindowEvent::Touch(touch) => {
+                                let point = (
+                                    (touch.location.x / scale) as f32,
+                                    (touch.location.y / scale) as f32,
+                                );
+                                let events = self.touches.input(touch.id, touch.phase, point, now);
+                                for event in events {
+                                    use gestures::Gesture;
+                                    match event {
+                                        Gesture::Begin(p) => {
+                                            self.touch_position = Some(p);
+                                            session.begin_pan(p.0, p.1);
                                         }
-                                        *last = touch.location;
+                                        Gesture::Pan(p) => {
+                                            if self.touches.is_multi() {
+                                                session.pan_media(p);
+                                            } else {
+                                                let last =
+                                                    self.touch_position.replace(p).unwrap_or(p);
+                                                let captured = session.pan_to(p.0, p.1);
+                                                if !captured
+                                                    && !session.viewer().has_overlay()
+                                                    && session.viewer().pan_axis()
+                                                        == Some(PanAxis::Vertical)
+                                                    && session.settings().reading_mode
+                                                        == ReadingMode::Continuous
+                                                {
+                                                    session.scroll_by(last.1 - p.1);
+                                                }
+                                            }
+                                        }
+                                        Gesture::Zoom { factor, focal } => {
+                                            session.zoom_media(factor, focal);
+                                        }
+                                        Gesture::Context(p) => {
+                                            self.paging.cancel_tail();
+                                            session.context_menu(Some(p));
+                                        }
+                                        Gesture::Tap(p) => {
+                                            session.end_pan();
+                                            self.paging.cancel_tail();
+                                            if !session.primary_tap(p) {
+                                                session.pointer_moved(Some(p), now);
+                                                session.pointer_button(
+                                                    PointerButtonInput {
+                                                        pressed: true,
+                                                        click_count: 1,
+                                                    },
+                                                    now,
+                                                );
+                                                session.pointer_button(
+                                                    PointerButtonInput {
+                                                        pressed: false,
+                                                        click_count: 1,
+                                                    },
+                                                    now,
+                                                );
+                                            }
+                                        }
+                                        Gesture::End { delta } => {
+                                            let axis = session.viewer().pan_axis();
+                                            let captured = session.pan_to(point.0, point.1);
+                                            session.end_pan();
+                                            let delta = if axis == Some(PanAxis::Horizontal) {
+                                                delta.0
+                                            } else {
+                                                delta.1
+                                            };
+                                            if !captured
+                                                && !session.viewer().has_overlay()
+                                                && session.settings().reading_mode
+                                                    == ReadingMode::Paginated
+                                                && delta.abs() >= 40.0
+                                            {
+                                                self.paging.turn(
+                                                    session,
+                                                    if delta > 0.0 { 1 } else { -1 },
+                                                )?;
+                                            }
+                                        }
+                                        Gesture::Cancel => {
+                                            session.end_pan();
+                                            self.touch_position = None;
+                                        }
                                     }
                                 }
-                                TouchPhase::Ended => {
-                                    if let Some((id, start, _)) = self.touch.take()
-                                        && id == touch.id
-                                    {
-                                        let captured = session.pan_to(
-                                            (touch.location.x / scale) as f32,
-                                            (touch.location.y / scale) as f32,
-                                        );
-                                        let axis = session.viewer().pan_axis();
-                                        session.end_pan();
-                                        if captured {
-                                            self.paging.cancel_tail();
-                                        }
-                                        let dx = (start.x - touch.location.x) / scale;
-                                        let dy = (start.y - touch.location.y) / scale;
-                                        let delta = if axis == Some(PanAxis::Horizontal) {
-                                            dx
-                                        } else {
-                                            dy
-                                        };
-                                        if !captured
-                                            && session.settings().reading_mode
-                                                == ReadingMode::Paginated
-                                            && delta.abs() >= 40.0
-                                        {
-                                            self.paging
-                                                .turn(session, if delta > 0.0 { 1 } else { -1 })?;
-                                        } else if dx.hypot(dy) < 5.0 {
-                                            self.paging.cancel_tail();
-                                            session.pointer_moved(
-                                                Some((
-                                                    (touch.location.x / scale) as f32,
-                                                    (touch.location.y / scale) as f32,
-                                                )),
-                                                now,
-                                            );
-                                            session.pointer_button(
-                                                PointerButtonInput {
-                                                    pressed: true,
-                                                    click_count: 1,
-                                                },
-                                                now,
-                                            );
-                                            session.pointer_button(
-                                                PointerButtonInput {
-                                                    pressed: false,
-                                                    click_count: 1,
-                                                },
-                                                now,
-                                            );
-                                        }
-                                    }
-                                }
-                                TouchPhase::Cancelled => {
-                                    session.end_pan();
-                                    self.touch = None;
-                                }
-                            },
+                            }
                             _ => (),
                         }
                     }
@@ -924,12 +994,24 @@ impl ApplicationHandler<Event> for App {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(gestures::Gesture::Context(p)) = self.touches.tick(self.started.elapsed()) {
+            if let Some(session) = &mut self.session {
+                self.paging.cancel_tail();
+                session.context_menu(Some(p));
+            }
+            if let Err(error) = self.pump() {
+                self.error(error);
+            }
+        }
         let control = if std::mem::take(&mut self.poll_again) {
             ControlFlow::Poll
         } else if let Some(deadline) = self
             .session
             .as_ref()
             .and_then(|session| session.viewer().next_wakeup())
+            .into_iter()
+            .chain(self.touches.deadline())
+            .min()
         {
             ControlFlow::WaitUntil(self.started + deadline)
         } else {
