@@ -1,3 +1,5 @@
 # Import fingerprints include source bytes, so checkout must preserve LF on Windows.
 flow-semantic-xhtml/**/*.xhtml text eol=lf
 html-import-baseline.txt text eol=lf
+# SVG sources must match their byte-for-byte copies in the EPUB fixtures.
+svg/*.svg text eol=lf
