@@ -9,7 +9,7 @@ pub mod cache_codec;
 pub mod formats;
 pub mod layout;
 #[cfg(feature = "render")]
-pub mod lightbox;
+mod media_transform;
 pub mod model;
 pub mod navigation;
 pub mod pagination;

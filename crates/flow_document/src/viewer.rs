@@ -5,7 +5,11 @@
 //! Application UI and platform lifecycle remain outside the engine.
 
 pub use crate::render::{FontResource, ImagePixels, ImageRequest};
+mod input;
 mod media;
+mod media_views;
+pub use input::*;
+pub use media_views::*;
 #[cfg(test)]
 mod media_tests;
 
@@ -31,24 +35,6 @@ use crate::{
     },
 };
 use std::{sync::Arc, time::Duration};
-
-/// Dominant direction, fixed after the viewer's pan threshold is crossed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PanAxis {
-    Horizontal,
-    Vertical,
-}
-
-struct OverflowPan {
-    origin: (f32, f32),
-    previous: (f32, f32),
-    owner: Option<OverflowOwner>,
-    horizontal: Option<bool>,
-}
-
-const POINTER_DRAG_THRESHOLD: f32 = 5.0;
-const LINK_ACTIVATION_DELAY: Duration = Duration::from_millis(500);
-const PAGE_WHEEL_THRESHOLD: f32 = 15.0;
 
 #[derive(Clone)]
 pub struct ViewerPosition {
@@ -77,17 +63,10 @@ struct NoteReturnContext {
 }
 
 struct SelectionDrag {
-    pub origin: (f32, f32),
     pub activation: Option<ViewerActivation>,
     pub moved: bool,
     pub granularity: crate::selection::SelectionGranularity,
     pub base: Selection,
-}
-
-struct PendingLinkActivation {
-    activation: ViewerActivation,
-    focus: Option<NavigationIdentity>,
-    deadline: Duration,
 }
 
 /// Work the platform host must perform on behalf of a document viewer.
@@ -98,12 +77,21 @@ pub enum ViewerEffect {
     FollowLink(flow::Destination),
     RequestImageMetadata(ImageRequest),
     RequestImagePixels(ImageRequest),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PointerButtonInput {
-    pub pressed: bool,
-    pub click_count: u8,
+    InspectMedia {
+        target: MediaTarget,
+        origin: InteractionOrigin,
+    },
+    MediaViewChanged(MediaViewId),
+    MediaViewClosed {
+        id: MediaViewId,
+        reason: MediaCloseReason,
+    },
+    ContextAvailable(ContextTarget),
+    InputReleased {
+        pointer: PointerId,
+        interaction: InteractionId,
+        reason: CancelReason,
+    },
 }
 
 /// Revisions let an embedder observe state classes without turning every
@@ -119,11 +107,9 @@ pub struct ViewerRevisions {
 
 enum Action {
     Resize((u32, u32)),
-    Tick(Duration),
     SetContinuousScrollPosition(f32),
     SetReadingMode(ReadingMode),
     ScrollBy(f32),
-    Wheel(f32),
     ScrollTo(f32),
     FocusAdjacent {
         direction: isize,
@@ -147,14 +133,6 @@ enum Action {
     ActivateFocused,
     ActivateDestination(flow::Destination),
     Back,
-    PointerMoved {
-        position: Option<(f32, f32)>,
-        now: Duration,
-    },
-    PointerButton {
-        input: PointerButtonInput,
-        now: Duration,
-    },
     CopySelection,
 }
 
@@ -234,11 +212,9 @@ pub struct DocumentViewer {
     max_width_points: f32,
     dark_mode: bool,
     renderer: Renderer,
-    lightbox: Option<crate::lightbox::MediaLightbox>,
-    media_menu: Option<crate::lightbox::MediaMenu>,
-    media_press: Option<(f32, f32)>,
+    input_state: input::InputState,
+    media_views: media_views::MediaViews,
     pointer_position: Option<(f32, f32)>,
-    page_wheel_accumulator: f32,
     hovered_link: Option<NavigationIdentity>,
     size: (u32, u32),
     reading_mode: ReadingMode,
@@ -270,11 +246,9 @@ pub struct DocumentViewer {
     visual_selection: bool,
     selection_preferred_x: Option<f32>,
     selection_drag: Option<SelectionDrag>,
-    pending_link_activation: Option<PendingLinkActivation>,
     last_selection_page_turn: Option<Duration>,
     overflow: HorizontalOverflowState,
     overflow_focus_fragment: Option<(ReadingMode, usize)>,
-    overflow_pan: Option<OverflowPan>,
     effects: Vec<ViewerEffect>,
     revisions: ViewerRevisions,
 }
@@ -302,11 +276,9 @@ impl DocumentViewer {
             max_width_points,
             dark_mode,
             renderer,
-            lightbox: None,
-            media_menu: None,
-            media_press: None,
+            input_state: Default::default(),
+            media_views: Default::default(),
             pointer_position: None,
-            page_wheel_accumulator: 0.0,
             hovered_link: None,
             size: (920, 760),
             reading_mode,
@@ -338,11 +310,9 @@ impl DocumentViewer {
             visual_selection: false,
             selection_preferred_x: None,
             selection_drag: None,
-            pending_link_activation: None,
             last_selection_page_turn: None,
             overflow: HorizontalOverflowState::default(),
             overflow_focus_fragment: None,
-            overflow_pan: None,
             effects: Vec::new(),
             revisions: ViewerRevisions::default(),
         }
@@ -426,87 +396,7 @@ impl DocumentViewer {
         self.history.is_empty()
     }
 
-    pub fn cancel_pending_interaction(&mut self) {
-        self.media_press = None;
-        self.selection_drag = None;
-        self.overflow_pan = None;
-        self.pending_link_activation = None;
-    }
-
-    /// Inspect the current transient media overlay without mutating its state.
-    pub fn lightbox(&self) -> Option<&crate::lightbox::MediaLightbox> {
-        self.lightbox.as_ref()
-    }
-
-    /// Open a resource with stable intrinsic dimensions. No document state is
-    /// moved into the overlay, so dismissal leaves selection and focus intact.
-    pub fn open_media(&mut self, resource: ImageRequest, intrinsic: (f32, f32)) -> bool {
-        if self.document.is_none() {
-            return false;
-        }
-        let Some(transform) = crate::lightbox::MediaTransform::new(
-            intrinsic,
-            (self.size.0 as f32, self.size.1 as f32),
-        ) else {
-            return false;
-        };
-        self.cancel_pending_interaction();
-        self.media_menu = None;
-        let pixels = self.renderer.media_pixels(&resource);
-        let source_generation = self.renderer.media_source_generation(&resource);
-        self.lightbox = Some(crate::lightbox::MediaLightbox {
-            resource,
-            transform,
-            pixels,
-            focus: 0,
-            requested_axis: 0,
-            source_generation,
-        });
-        self.request_media_resolution(1.0);
-        self.request_redraw();
-        true
-    }
-
-    pub fn dismiss_media(&mut self) -> bool {
-        let had_menu = self.media_menu.take().is_some();
-        self.media_press = None;
-        if self.lightbox.take().is_none() && !had_menu {
-            return false;
-        }
-        self.cancel_pending_interaction();
-        self.request_redraw();
-        true
-    }
-
-    /// Returns consumption, not whether the transform changed. Limit conditions
-    /// must never permit host navigation fallbacks.
-    pub fn pan_media(&mut self, delta: (f32, f32)) -> bool {
-        let Some(lightbox) = &mut self.lightbox else {
-            return false;
-        };
-        lightbox.transform.pan_by(delta);
-        self.request_redraw();
-        true
-    }
-
-    pub fn zoom_media(&mut self, factor: f32, focal: (f32, f32)) -> bool {
-        let Some(lightbox) = &mut self.lightbox else {
-            return false;
-        };
-        lightbox.transform.zoom_by(factor, focal);
-        self.request_redraw();
-        true
-    }
-
-    pub fn reset_media(&mut self) -> bool {
-        let Some(lightbox) = &mut self.lightbox else {
-            return false;
-        };
-        lightbox.transform.reset();
-        self.request_redraw();
-        true
-    }
-
+    /// Whether the retained selection is visually highlighted.
     pub fn visual_selection(&self) -> bool {
         self.visual_selection
     }
@@ -539,36 +429,26 @@ impl DocumentViewer {
     }
 
     fn dispatch(&mut self, action: Action) -> ActionResult {
-        if self.has_overlay() {
-            match &action {
-                Action::Resize(_) | Action::Tick(_) | Action::SetReadingMode(_) => {}
-                Action::PointerButton { input, .. } => {
-                    if input.pressed {
-                        self.media_press = self.pointer_position;
-                    } else if let Some(start) = self.media_press.take()
-                        && let Some(p) = self.pointer_position
-                        && (p.0 - start.0).hypot(p.1 - start.1) < POINTER_DRAG_THRESHOLD
-                    {
-                        self.primary_tap(p);
-                    }
-                    return ActionResult { value: true };
-                }
-                Action::Back => {
-                    return ActionResult {
-                        value: self.dismiss_media(),
-                    };
-                }
-                Action::PointerMoved { position, .. } => {
-                    if let (Some(old), Some(new)) = (self.pointer_position, *position)
-                        && self.media_press.is_some_and(|p| p.1 >= 44.0)
-                    {
-                        self.pan_media((new.0 - old.0, new.1 - old.1));
-                    }
-                    self.pointer_position = *position;
-                    return ActionResult { value: true };
-                }
-                _ => return ActionResult { value: true },
-            }
+        if matches!(
+            &action,
+            Action::SetReadingMode(_)
+                | Action::SetContinuousScrollPosition(_)
+                | Action::ScrollTo(_)
+                | Action::FocusAdjacent { .. }
+                | Action::ToggleVisualSelection
+                | Action::MoveVisualSelection { .. }
+                | Action::ClearSelection
+                | Action::RestorePosition(_)
+                | Action::SetSearchQuery { .. }
+                | Action::MoveToSearchMatch { .. }
+                | Action::NavigateToHeading(_)
+                | Action::ActivateFocused
+                | Action::ActivateDestination(_)
+                | Action::Back
+        ) || (self.reading_mode == ReadingMode::Paginated
+            && matches!(&action, Action::ScrollBy(_)))
+        {
+            self.cancel_inputs(CancelReason::Canceled);
         }
         let before_position = (
             self.reading_mode,
@@ -586,13 +466,11 @@ impl DocumentViewer {
 
         let result = match action {
             Action::Resize(size) => self.reduce_resize(size),
-            Action::Tick(now) => self.reduce_tick(now),
             Action::SetContinuousScrollPosition(position) => {
                 self.reduce_set_continuous_scroll_position(position)
             }
             Action::SetReadingMode(mode) => self.reduce_set_reading_mode(mode),
             Action::ScrollBy(delta) => self.reduce_scroll_by(delta),
-            Action::Wheel(delta) => self.reduce_wheel(delta),
             Action::ScrollTo(position) => self.reduce_scroll_to(position),
             Action::FocusAdjacent {
                 direction,
@@ -615,8 +493,6 @@ impl DocumentViewer {
                 self.reduce_activate_destination(&destination, None, None)
             }
             Action::Back => self.reduce_go_back(),
-            Action::PointerMoved { position, now } => self.reduce_pointer_moved(position, now),
-            Action::PointerButton { input, now } => self.reduce_pointer_button(input, now),
             Action::CopySelection => self.reduce_copy_selection(),
         };
 
@@ -656,34 +532,6 @@ impl DocumentViewer {
             .collect()
     }
 
-    pub fn next_wakeup(&self) -> Option<Duration> {
-        self.pending_link_activation
-            .as_ref()
-            .map(|pending| pending.deadline)
-    }
-
-    pub fn tick(&mut self, now: Duration) {
-        self.dispatch(Action::Tick(now));
-    }
-
-    fn reduce_tick(&mut self, now: Duration) -> ActionResult {
-        let ready = self
-            .pending_link_activation
-            .as_ref()
-            .is_some_and(|pending| pending.deadline <= now);
-        if !ready {
-            return ActionResult::default();
-        }
-        let pending = self
-            .pending_link_activation
-            .take()
-            .expect("ready link activation exists");
-        if let Some(focus) = pending.focus {
-            self.focused = Some(focus);
-        }
-        self.reduce_activation(&pending.activation)
-    }
-
     /// Exclusively borrow a reusable font owner for one complete operation.
     /// No font backend is retained in this viewer by contextual operations.
     pub fn with_font_context<R>(
@@ -705,7 +553,7 @@ impl DocumentViewer {
         {
             return false;
         }
-        self.invalidate_svg_media();
+        self.invalidate_media_views();
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         true
@@ -715,7 +563,7 @@ impl DocumentViewer {
         if !self.renderer.set_font_resources(resources) {
             return false;
         }
-        self.invalidate_svg_media();
+        self.invalidate_media_views();
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         true
@@ -726,7 +574,7 @@ impl DocumentViewer {
         let previous = self.renderer.environment_key();
         self.renderer.set_resource_namespace(namespace);
         if self.renderer.environment_key() != previous {
-            self.dismiss_media();
+            self.close_media_views();
         }
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
@@ -740,7 +588,7 @@ impl DocumentViewer {
         if !self.renderer.register_font_resource(resource) {
             return false;
         }
-        self.invalidate_svg_media();
+        self.invalidate_media_views();
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         true
@@ -772,6 +620,7 @@ impl DocumentViewer {
     /// Replaces the displayed document while recovering a selection from its
     /// logical-text context where possible.
     pub fn replace_document(&mut self, result: Result<FlowDocument, String>) {
+        self.close_media_views();
         self.renderer.cancel_image_loads();
         self.effects.retain(|e| {
             !matches!(
@@ -779,11 +628,9 @@ impl DocumentViewer {
                 ViewerEffect::RequestImageMetadata(_) | ViewerEffect::RequestImagePixels(_)
             )
         });
-        self.dismiss_media();
+        self.close_media_views();
         self.overflow = HorizontalOverflowState::default();
         self.overflow_focus_fragment = None;
-        self.overflow_pan = None;
-        self.pending_link_activation = None;
         self.capture_anchor();
         let recovery = self
             .document
@@ -874,7 +721,6 @@ impl DocumentViewer {
             self.renderer.discover_image_metadata(document);
         }
         self.collect_image_requests();
-        self.pending_link_activation = None;
         self.selection_drag = None;
         self.last_selection_page_turn = None;
         self.hovered_link = None;
@@ -894,7 +740,7 @@ impl DocumentViewer {
                 ViewerEffect::RequestImageMetadata(_) | ViewerEffect::RequestImagePixels(_)
             )
         });
-        self.dismiss_media();
+        self.close_media_views();
         ViewerSession {
             document_name: std::mem::take(&mut self.document_name),
             document: self.document.take(),
@@ -958,7 +804,6 @@ impl DocumentViewer {
         self.overflow = session.overflow;
         self.overflow.focused = None;
         self.overflow_focus_fragment = None;
-        self.overflow_pan = None;
     }
 
     fn allocate_semantic_key(&mut self) -> SemanticKey {
@@ -968,6 +813,7 @@ impl DocumentViewer {
     }
 
     fn invalidate_active_artifacts(&mut self) {
+        self.cancel_inputs(CancelReason::GeometryChanged);
         self.composition_key = None;
         self.continuous_key = None;
         self.pagination_key = None;
@@ -975,10 +821,9 @@ impl DocumentViewer {
     }
 
     fn reset_session_state(&mut self) {
-        self.dismiss_media();
+        self.close_media_views();
         self.overflow = HorizontalOverflowState::default();
         self.overflow_focus_fragment = None;
-        self.overflow_pan = None;
         self.scroll_y = 0.0;
         self.current_page = 0;
         self.page_anchor = Some(0);
@@ -1102,7 +947,7 @@ impl DocumentViewer {
         options: crate::images::ImageResourceOptions,
     ) -> Result<(), crate::svg::SvgError> {
         self.renderer.set_image_resource_options(options)?;
-        self.invalidate_svg_media();
+        self.invalidate_media_views();
         self.request_redraw();
         Ok(())
     }
@@ -1128,6 +973,7 @@ impl DocumentViewer {
             _ => true,
         });
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        self.notify_media_resources();
         self.request_redraw();
         Ok(())
     }
@@ -1148,6 +994,7 @@ impl DocumentViewer {
         if self.renderer.layout_revision() != previous {
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
@@ -1168,6 +1015,7 @@ impl DocumentViewer {
         if self.renderer.layout_revision() != previous {
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
@@ -1185,6 +1033,7 @@ impl DocumentViewer {
             return false;
         }
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
@@ -1199,6 +1048,7 @@ impl DocumentViewer {
             return false;
         }
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
@@ -1220,6 +1070,7 @@ impl DocumentViewer {
         if self.renderer.layout_revision() != previous_layout {
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
@@ -1232,6 +1083,7 @@ impl DocumentViewer {
         if self.renderer.layout_revision() != previous_layout {
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
@@ -1246,6 +1098,7 @@ impl DocumentViewer {
         if self.renderer.layout_revision() != previous {
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
+        self.notify_media_resources();
         self.request_redraw();
         Ok(())
     }
@@ -1258,25 +1111,26 @@ impl DocumentViewer {
         if self.renderer.layout_revision() != previous_layout {
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
+        self.notify_media_resources();
         self.request_redraw();
         true
     }
 
     pub fn fail_image_metadata(&mut self, request: &ImageRequest) {
         self.renderer.fail_image_metadata(request);
+        self.notify_media_resources();
+        self.request_redraw();
     }
 
     pub fn fail_image_pixels(&mut self, request: &ImageRequest) {
         self.renderer.fail_image_pixels(request);
+        self.notify_media_resources();
+        self.request_redraw();
     }
 
     pub fn retry_image(&mut self, request: &ImageRequest) {
         self.renderer.retry_image(request);
-        if let Some(lightbox) = &mut self.lightbox
-            && lightbox.resource.key() == request.key()
-        {
-            lightbox.requested_axis = 0;
-        }
+        self.refresh_media_views();
         if let Some(document) = &self.document {
             self.renderer.discover_image_metadata(document);
         }
@@ -1288,9 +1142,7 @@ impl DocumentViewer {
 
     pub fn trim_image_cache(&mut self) {
         self.renderer.trim_image_cache();
-        if let Some(lightbox) = &mut self.lightbox {
-            lightbox.requested_axis = 0;
-        }
+        self.refresh_media_views();
         if let Some(document) = &self.document {
             self.renderer.discover_image_metadata(document);
         }
@@ -1312,9 +1164,7 @@ impl DocumentViewer {
         }
         self.capture_anchor();
         self.size = size;
-        if let Some(lightbox) = &mut self.lightbox {
-            lightbox.transform.resize((size.0 as f32, size.1 as f32));
-        }
+        self.cancel_inputs(CancelReason::GeometryChanged);
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         ActionResult { value: true }
@@ -1489,7 +1339,6 @@ impl DocumentViewer {
     }
 
     fn ensure_composition(&mut self, content_width: f32) -> Option<()> {
-        let document = self.document.as_ref()?;
         let composition_key = CompositionKey {
             semantic: self.semantic_key?,
             environment: self.renderer.environment_key(),
@@ -1500,6 +1349,8 @@ impl DocumentViewer {
             return Some(());
         }
 
+        self.cancel_inputs(CancelReason::GeometryChanged);
+        let document = self.document.as_ref()?;
         let _span = crate::telemetry::phase_span!(
             "flow.viewer.layout",
             content_width = content_width as f64,
@@ -1525,7 +1376,7 @@ impl DocumentViewer {
                 false
             }
         });
-        self.overflow_pan = None;
+        // Captures are canceled when publishing replacement geometry.
         self.composed = composed;
         self.composition_key = Some(composition_key);
         // Retain semantic navigation, but discard coordinates from a previous
@@ -1655,7 +1506,7 @@ impl DocumentViewer {
         self.reading_mode = settings.reading_mode;
         self.renderer.set_settings(settings.into());
         if layout_changed {
-            self.invalidate_svg_media();
+            self.invalidate_media_views();
             self.invalidate_active_artifacts();
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
@@ -1765,9 +1616,6 @@ impl DocumentViewer {
     /// Scroll a visible owner without changing focus (e.g. an accessibility
     /// scroll action). Returns true even when already at the requested limit.
     pub fn scroll_horizontal(&mut self, owner: OverflowOwner, delta: f32) -> bool {
-        if self.has_overlay() {
-            return true;
-        }
         let Some(placement) = self
             .visible_horizontal_overflows()
             .into_iter()
@@ -1783,9 +1631,6 @@ impl DocumentViewer {
 
     /// Returns true when a focused viewport consumes the key, even at a limit.
     pub fn scroll_focused_horizontal(&mut self, delta: f32) -> bool {
-        if self.has_overlay() {
-            return true;
-        }
         self.validate_overflow_focus();
         let placement = self
             .visible_horizontal_overflows()
@@ -1801,10 +1646,8 @@ impl DocumentViewer {
     }
 
     /// Returns true when horizontal wheel input belongs to the hovered viewport.
+    #[cfg(test)]
     pub fn wheel_horizontal(&mut self, delta: f32) -> bool {
-        if self.has_overlay() {
-            return true;
-        }
         let Some(placement) = self
             .pointer_position
             .and_then(|(x, y)| self.overflow_at(x, y))
@@ -1817,96 +1660,14 @@ impl DocumentViewer {
         true
     }
 
-    /// Begin a touch/pan gesture, independent of mouse text selection.
-    pub fn begin_pan(&mut self, x: f32, y: f32) {
-        self.overflow_pan = Some(OverflowPan {
-            origin: (x, y),
-            previous: (x, y),
-            horizontal: None,
-            owner: self.overflow_at(x, y).map(|p| p.owner),
-        });
-    }
-
-    /// Returns true if overflow owns this gesture. Ownership is retained at
-    /// limits and after leaving the viewport; hosts must not turn pages then.
-    /// Vertical pans retain the host's existing document-navigation behavior.
-    pub fn pan_to(&mut self, x: f32, y: f32) -> bool {
-        if self.media_menu.is_some() {
-            return true;
-        }
-        let Some(mut pan) = self.overflow_pan.take() else {
-            return false;
-        };
-        if self.lightbox.is_some() {
-            let delta = (x - pan.previous.0, y - pan.previous.1);
-            pan.previous = (x, y);
-            self.overflow_pan = Some(pan);
-            return self.pan_media(delta);
-        }
-        let dx = x - pan.origin.0;
-        let dy = y - pan.origin.1;
-        if pan.horizontal.is_none() && dx.hypot(dy) >= POINTER_DRAG_THRESHOLD {
-            pan.horizontal = Some(dx.abs() > dy.abs());
-        }
-        let captured = pan.horizontal == Some(true) && pan.owner.is_some();
-        if captured
-            && let Some(placement) = self
-                .visible_horizontal_overflows()
-                .into_iter()
-                .find(|p| Some(p.owner) == pan.owner)
-        {
-            self.overflow.scroll(placement, pan.previous.0 - x);
-            self.refresh_hover();
-            self.request_redraw();
-        }
-        if pan.horizontal.is_some() {
-            pan.previous = (x, y);
-        }
-        self.overflow_pan = Some(pan);
-        captured
-    }
-
-    /// None until the drag threshold is crossed (or when no pan is active).
-    /// Hosts use this to defer document scrolling and retain the same axis lock.
-    pub fn pan_axis(&self) -> Option<PanAxis> {
-        self.overflow_pan.as_ref()?.horizontal.map(|horizontal| {
-            if horizontal {
-                PanAxis::Horizontal
-            } else {
-                PanAxis::Vertical
-            }
-        })
-    }
-
-    pub fn end_pan(&mut self) {
-        self.overflow_pan = None;
-    }
-
-    pub fn wheel(&mut self, delta: f32) {
-        self.dispatch(Action::Wheel(delta));
-    }
-
-    fn reduce_wheel(&mut self, delta: f32) -> ActionResult {
-        if delta != 0.0 {
-            self.pending_link_activation = None;
-        }
-        if self.reading_mode == ReadingMode::Paginated {
-            self.page_wheel_accumulator += delta;
-            if self.page_wheel_accumulator.abs() < PAGE_WHEEL_THRESHOLD {
-                return ActionResult::default();
-            }
-            let direction = self.page_wheel_accumulator.signum();
-            self.page_wheel_accumulator = 0.0;
-            return self.reduce_scroll_by(direction);
-        }
-        self.reduce_scroll_by(delta)
-    }
-
     pub fn scroll_by(&mut self, delta: f32) -> bool {
         self.dispatch(Action::ScrollBy(delta)).value
     }
 
     fn reduce_scroll_by(&mut self, delta: f32) -> ActionResult {
+        if !delta.is_finite() || delta == 0.0 {
+            return ActionResult::default();
+        }
         if self.reading_mode == ReadingMode::Paginated {
             let last = self.pages.pages.len().saturating_sub(1);
             let next = self
@@ -2227,16 +1988,20 @@ impl DocumentViewer {
     }
 
     fn reduce_activate_focused(&mut self) -> ActionResult {
-        if let Some(target) = self
-            .focused
-            .as_ref()
-            .and_then(|id| self.navigation.target(id))
-            && target.flow_destination().is_none()
-            && let Some((request, size)) = target.flow_node().and_then(|id| self.media_for_node(id))
+        if let Some(ContextTarget {
+            media: Some(target),
+            action: None,
+            ..
+        }) = self.context_target(None)
         {
-            return ActionResult {
-                value: self.open_media(request, size),
-            };
+            self.effects.push(ViewerEffect::InspectMedia {
+                target,
+                origin: InteractionOrigin {
+                    document: self.media_views.document,
+                    point: None,
+                },
+            });
+            return ActionResult { value: true };
         }
         let activation = self
             .focused
@@ -2381,15 +2146,7 @@ impl DocumentViewer {
         scale: f32,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(scale.is_finite() && scale > 0.0, "invalid render scale");
-        if let Some(lightbox) = &mut self.lightbox {
-            lightbox.transform.resize((width as f32, height as f32));
-        }
         self.size = (width, height);
-        if self.lightbox.is_some() {
-            self.paint_media(surface, scale);
-            self.collect_image_requests();
-            return Ok(());
-        }
         self.renderer.set_font_size(self.font_size_points);
         if let Some(error) = self.document_error.clone() {
             self.content_height = height as f32;
@@ -2480,46 +2237,24 @@ impl DocumentViewer {
             self.renderer
                 .paint_error_into(surface, "document is empty", width, height, scale)?;
         }
-        self.paint_media(surface, scale);
+
         self.collect_image_requests();
         Ok(())
     }
 
-    pub fn pointer_button(&mut self, input: PointerButtonInput, now: Duration) {
-        self.dispatch(Action::PointerButton { input, now });
-    }
-
-    fn reduce_pointer_button(&mut self, input: PointerButtonInput, now: Duration) -> ActionResult {
-        if input.pressed {
-            self.media_press = self
-                .pointer_position
-                .filter(|(x, y)| self.image_node_at(*x, *y).is_some());
-            if self.media_press.is_some()
-                && self
-                    .pointer_position
-                    .is_some_and(|(x, y)| self.navigation_target_at_pointer(x, y).is_none())
-            {
-                return ActionResult { value: true };
-            }
-            self.begin_pointer_selection(input.click_count);
-        } else {
-            if let Some(start) = self.media_press.take()
-                && let Some(end) = self.pointer_position
-                && (end.0 - start.0).hypot(end.1 - start.1) < POINTER_DRAG_THRESHOLD
-                && self.primary_tap(end)
-            {
-                return ActionResult { value: true };
-            }
-            self.finish_pointer_selection(now);
+    /// Advance selection-edge navigation for a captured interaction using host time.
+    /// This is not a gesture/click timer; stale IDs remain non-fallback outcomes.
+    pub fn advance_input(&mut self, id: InteractionId, now: Duration) -> InputOutcome {
+        if !self.input_is_active(id) {
+            return InputOutcome::Stale;
         }
-        ActionResult { value: true }
+        self.track_input_change(|v| {
+            v.update_selection_pointer(v.pointer_position, now);
+        });
+        InputOutcome::Handled
     }
 
-    pub fn pointer_moved(&mut self, position: Option<(f32, f32)>, now: Duration) {
-        self.dispatch(Action::PointerMoved { position, now });
-    }
-
-    fn reduce_pointer_moved(
+    fn update_selection_pointer(
         &mut self,
         position: Option<(f32, f32)>,
         now: Duration,
@@ -2528,13 +2263,6 @@ impl DocumentViewer {
         self.pointer_position = position;
         let previous = self.hovered_link.clone();
         let mut selection_changed = false;
-        if let (Some((pointer_x, pointer_y)), Some(drag)) = (position, &mut self.selection_drag)
-            && !drag.moved
-            && ((pointer_x - drag.origin.0).powi(2) + (pointer_y - drag.origin.1).powi(2)).sqrt()
-                >= POINTER_DRAG_THRESHOLD
-        {
-            drag.moved = true;
-        }
         if let Some((pointer_x, pointer_y)) = position
             && self.selection_drag.as_ref().is_some_and(|drag| drag.moved)
             && let Some(active) = self.text_position_at_pointer(pointer_x, pointer_y)
@@ -2632,7 +2360,6 @@ impl DocumentViewer {
     }
 
     fn begin_pointer_selection(&mut self, click_count: u8) {
-        self.pending_link_activation = None;
         let Some((pointer_x, pointer_y)) = self.pointer_position else {
             return;
         };
@@ -2660,7 +2387,7 @@ impl DocumentViewer {
                         })
                     })
             });
-        let granularity = match click_count {
+        let granularity = match if activation.is_some() { 1 } else { click_count } {
             0 | 1 => SelectionGranularity::Character,
             2 => SelectionGranularity::Word,
             _ => SelectionGranularity::Block,
@@ -2681,7 +2408,6 @@ impl DocumentViewer {
         self.selection_preferred_x = None;
         self.last_selection_page_turn = None;
         self.selection_drag = Some(SelectionDrag {
-            origin: (pointer_x, pointer_y),
             activation,
             moved: false,
             granularity,
@@ -2689,7 +2415,7 @@ impl DocumentViewer {
         });
     }
 
-    fn finish_pointer_selection(&mut self, now: Duration) {
+    fn finish_pointer_selection(&mut self) {
         let Some(drag) = self.selection_drag.take() else {
             return;
         };
@@ -2697,7 +2423,7 @@ impl DocumentViewer {
         if !drag.moved && drag.granularity == SelectionGranularity::Character {
             self.selection = None;
             if let Some(activation) = drag.activation {
-                self.defer_link_activation(activation, now);
+                self.activate_pointer_link(activation);
             } else {
                 self.request_redraw();
             }
@@ -2749,7 +2475,7 @@ impl DocumentViewer {
     /// or generated action. Platform tap zones use this to give content
     /// activation precedence over page turns.
     pub fn has_activation_at(&self, pointer_x: f32, pointer_y: f32) -> bool {
-        if self.has_overlay() || self.image_node_at(pointer_x, pointer_y).is_some() {
+        if self.image_node_at(pointer_x, pointer_y).is_some() {
             return true;
         }
         self.navigation_target_at_pointer(pointer_x, pointer_y)
@@ -2823,19 +2549,17 @@ impl DocumentViewer {
         }
     }
 
-    fn defer_link_activation(&mut self, activation: ViewerActivation, now: Duration) {
+    fn activate_pointer_link(&mut self, activation: ViewerActivation) {
         let focus = self
             .pointer_position
             .and_then(|(pointer_x, pointer_y)| {
                 self.navigation_target_at_pointer(pointer_x, pointer_y)
             })
             .map(|target| target.identity());
-        self.pending_link_activation = Some(PendingLinkActivation {
-            activation,
-            focus,
-            deadline: now.saturating_add(LINK_ACTIVATION_DELAY),
-        });
-        self.request_redraw();
+        if let Some(focus) = focus {
+            self.focused = Some(focus);
+        }
+        self.reduce_activation(&activation);
     }
 
     fn reduce_activation(&mut self, activation: &ViewerActivation) -> ActionResult {
@@ -3241,57 +2965,6 @@ mod tests {
     }
 
     #[test]
-    fn media_modal_preserves_reading_state_and_consumes_input_at_limits() {
-        let mut viewer = viewer(&"paragraph of reading content.\n\n".repeat(100));
-        viewer.scroll_by(80.0);
-        let scroll = viewer.scroll_y;
-        let focus = viewer.focused.clone();
-        let selection = viewer.selection;
-        let revisions = viewer.revisions.position;
-        assert!(viewer.open_media(ImageRequest::new("image.png", None), (1000.0, 500.0)));
-        assert!(viewer.pan_media((100000.0, 100000.0)));
-        assert!(viewer.zoom_media(0.01, (200.0, 100.0)));
-        viewer.wheel(100.0);
-        viewer.scroll_by(100.0);
-        viewer.focus_adjacent(1, false);
-        viewer.pointer_button(
-            PointerButtonInput {
-                pressed: true,
-                click_count: 1,
-            },
-            Duration::ZERO,
-        );
-        viewer.pointer_button(
-            PointerButtonInput {
-                pressed: false,
-                click_count: 1,
-            },
-            Duration::ZERO,
-        );
-        assert!(viewer.wheel_horizontal(100.0));
-        assert_eq!(viewer.scroll_y, scroll);
-        assert_eq!(viewer.focused, focus);
-        assert_eq!(viewer.selection, selection);
-        assert_eq!(viewer.revisions.position, revisions);
-        assert!(viewer.dismiss_media());
-        assert!(!viewer.dismiss_media());
-        assert_eq!(viewer.scroll_y, scroll);
-    }
-
-    #[test]
-    fn media_overlay_is_not_saved_in_document_sessions() {
-        let mut viewer = viewer("first document");
-        assert!(viewer.open_media(ImageRequest::new("image.png", None), (100.0, 100.0)));
-        let saved = viewer.suspend_with_document("second", parse_document("second document"));
-        assert!(viewer.lightbox().is_none());
-        viewer.activate_session(saved);
-        assert!(viewer.lightbox().is_none());
-        assert!(viewer.open_media(ImageRequest::new("image.png", None), (100.0, 100.0)));
-        viewer.replace_document(Ok(parse_document("replacement")));
-        assert!(viewer.lightbox().is_none());
-    }
-
-    #[test]
     fn viewer_renders_and_exposes_document_behavior_without_an_app_shell() {
         let mut viewer = viewer("# First\n\nalpha needle\n\n## Second\n\nbeta needle\n");
 
@@ -3400,25 +3073,21 @@ mod tests {
             .map(NavigationTarget::identity)
             .unwrap();
         let margin = pointer.renderer.settings().theme.page_margin;
-        pointer.pointer_moved(
-            Some((pointer.layout_x + arrow_x, margin + arrow_y)),
-            Duration::ZERO,
-        );
-        pointer.pointer_button(
-            PointerButtonInput {
-                pressed: true,
-                click_count: 1,
+        let at = (pointer.layout_x + arrow_x, margin + arrow_y);
+        let InputOutcome::Capture { interaction, .. } = pointer.begin_input(
+            pointer.document_view_id().unwrap(),
+            PointerId(0),
+            DocumentInputStart::Primary {
+                at,
+                selection: SelectionIntent {
+                    unit: SelectionUnit::Character,
+                    extend: false,
+                },
             },
-            Duration::ZERO,
-        );
-        pointer.pointer_button(
-            PointerButtonInput {
-                pressed: false,
-                click_count: 1,
-            },
-            Duration::ZERO,
-        );
-        pointer.tick(LINK_ACTIVATION_DELAY);
+        ) else {
+            panic!("expected capture");
+        };
+        pointer.end_input(interaction, at);
         assert_eq!(pointer.focused, Some(first_reference));
 
         let mut mismatch = viewer("first[^a], second[^b].\n\n[^a]: alpha\n\n[^b]: beta\n");
@@ -3456,25 +3125,21 @@ mod tests {
     fn pointer_activates_inline_and_atomic_flow_links() {
         fn click(viewer: &mut DocumentViewer, document_x: f32, document_y: f32) -> String {
             let margin = viewer.renderer.settings().theme.page_margin;
-            viewer.pointer_moved(
-                Some((viewer.layout_x + document_x, margin + document_y)),
-                Duration::ZERO,
-            );
-            viewer.pointer_button(
-                PointerButtonInput {
-                    pressed: true,
-                    click_count: 1,
+            let at = (viewer.layout_x + document_x, margin + document_y);
+            let InputOutcome::Capture { interaction, .. } = viewer.begin_input(
+                viewer.document_view_id().unwrap(),
+                PointerId(0),
+                DocumentInputStart::Primary {
+                    at,
+                    selection: SelectionIntent {
+                        unit: SelectionUnit::Character,
+                        extend: false,
+                    },
                 },
-                Duration::ZERO,
-            );
-            viewer.pointer_button(
-                PointerButtonInput {
-                    pressed: false,
-                    click_count: 1,
-                },
-                Duration::ZERO,
-            );
-            viewer.tick(LINK_ACTIVATION_DELAY);
+            ) else {
+                panic!("expected capture");
+            };
+            viewer.end_input(interaction, at);
             viewer
                 .take_effects()
                 .into_iter()
@@ -3636,21 +3301,21 @@ mod tests {
             margin + line_y + line_height / 2.0 - viewer.scroll_y,
         );
 
-        viewer.pointer_moved(Some(pointer), Duration::ZERO);
-        viewer.pointer_button(
-            PointerButtonInput {
-                pressed: true,
-                click_count: 2,
+        let at = pointer;
+        let InputOutcome::Capture { interaction, .. } = viewer.begin_input(
+            viewer.document_view_id().unwrap(),
+            PointerId(0),
+            DocumentInputStart::Primary {
+                at,
+                selection: SelectionIntent {
+                    unit: SelectionUnit::Word,
+                    extend: false,
+                },
             },
-            Duration::ZERO,
-        );
-        viewer.pointer_button(
-            PointerButtonInput {
-                pressed: false,
-                click_count: 2,
-            },
-            Duration::ZERO,
-        );
+        ) else {
+            panic!("expected capture");
+        };
+        viewer.end_input(interaction, at);
 
         assert_eq!(
             selected_text(

@@ -6,8 +6,11 @@
 )]
 mod backend;
 mod book;
+mod clicks;
 mod gestures;
 mod paging;
+mod presentation;
+use presentation::{PanAxis, PointerButtonInput};
 mod telemetry;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -18,7 +21,7 @@ use flow_publication::{
     document::{
         pixels::{PixelBuffer, PixelFormat},
         settings::ReadingMode,
-        viewer::{FontResource, PanAxis, PointerButtonInput, ViewerEffect},
+        viewer::{FontResource, ViewerEffect},
     },
     reading_session::{
         LoadFailure, NavigationState, ReadingSession, ReadingSessionError, RequestId, SessionEffect,
@@ -72,7 +75,7 @@ struct Display {
 struct App {
     display: Option<Display>,
     backend: Backend,
-    session: Option<ReadingSession>,
+    session: Option<presentation::DemoSession>,
     generation: u64,
     requested_generation: u64,
     opening: bool,
@@ -82,9 +85,11 @@ struct App {
     started: Instant,
     modifiers: ModifiersState,
     touches: gestures::Touches,
+    clicks: clicks::MouseClicks,
     touch_position: Option<(f32, f32)>,
     mouse_position: Option<(f32, f32)>,
     poll_again: bool,
+    presentation_stamp: Option<presentation::PresentationStamp>,
     paging: paging::Paging,
     last_error: Option<String>,
     #[cfg(feature = "telemetry")]
@@ -118,9 +123,11 @@ pub fn run() -> Result<()> {
         started: Instant::now(),
         modifiers: ModifiersState::empty(),
         touches: Default::default(),
+        clicks: Default::default(),
         touch_position: None,
         mouse_position: None,
         poll_again: false,
+        presentation_stamp: None,
         paging: paging::Paging::default(),
         last_error: None,
         #[cfg(feature = "telemetry")]
@@ -215,7 +222,16 @@ impl App {
         }
         result
     }
+    fn cancel_input(&mut self) {
+        self.touches.cancel();
+        self.clicks.cancel();
+        self.touch_position = None;
+        if let Some(session) = &mut self.session {
+            session.cancel_pending_interaction();
+        }
+    }
     fn command(&mut self, command: Command) -> Result<()> {
+        self.cancel_input();
         if matches!(command, Command::Open) {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(generation) = self.begin_open() {
@@ -253,7 +269,8 @@ impl App {
                 } else {
                     1.0
                 };
-                session.set_font_size((session.settings().font_size + delta).clamp(8.0, 36.0));
+                let size = (session.settings().font_size + delta).clamp(8.0, 36.0);
+                session.set_font_size(size);
             }
             Command::Open => unreachable!(),
         }
@@ -264,6 +281,13 @@ impl App {
             return Ok(());
         };
         let effects = session.take_effects()?;
+        let stamp = session.presentation_stamp();
+        if self.presentation_stamp != Some(stamp) {
+            self.presentation_stamp = Some(stamp);
+            self.touches.cancel();
+            self.clicks.cancel();
+            self.touch_position = None;
+        }
         for effect in effects {
             let work = match effect {
                 SessionEffect::LoadDocument(request) => Some((
@@ -299,6 +323,7 @@ impl App {
                     None
                 }
                 SessionEffect::NavigationFinished { id, state } => {
+                    self.clicks.cancel();
                     if let Some(session) = &self.session {
                         self.paging.finished(id, &state, session);
                     }
@@ -398,7 +423,7 @@ impl App {
                         self.generation = generation;
                         self.paging.reset();
                         self.last_error = None;
-                        self.session = Some(session);
+                        self.session = Some(presentation::DemoSession::new(session, &self.fonts));
                         self.title = title;
                         self.set_status("Loading document…");
                         self.redraw();
@@ -553,7 +578,7 @@ impl App {
             .as_ref()
             .is_some_and(|session| session.settings().reading_mode == ReadingMode::Paginated);
         if let Some(session) = &mut self.session {
-            use flow_publication::document::lightbox::OverlayKey;
+            use presentation::OverlayKey;
             let overlay_key = match key {
                 Key::Named(NamedKey::Escape) => Some(OverlayKey::Escape),
                 Key::Named(NamedKey::Tab) => Some(OverlayKey::Tab {
@@ -569,7 +594,7 @@ impl App {
                 Key::Character(v) if v.as_str() == "0" => Some(OverlayKey::Reset),
                 _ => None,
             };
-            if session.viewer().has_overlay() {
+            if session.has_overlay() {
                 if let Some(key) = overlay_key {
                     session.overlay_key(key);
                 }
@@ -732,9 +757,6 @@ impl ApplicationHandler<Event> for App {
         self.display = None;
     }
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {
-        if let Some(session) = &mut self.session {
-            session.tick(self.started.elapsed());
-        }
         if let Err(error) = self.pump() {
             self.error(error);
         }
@@ -797,11 +819,22 @@ impl ApplicationHandler<Event> for App {
             match event {
                 WindowEvent::CloseRequested => event_loop.exit(),
                 WindowEvent::RedrawRequested => self.paint()?,
-                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.redraw(),
+                WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    self.cancel_input();
+                    self.redraw();
+                }
                 WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
                 WindowEvent::KeyboardInput { event, .. }
                     if event.state == ElementState::Pressed =>
                 {
+                    if !matches!(
+                        event.logical_key,
+                        Key::Named(
+                            NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super
+                        )
+                    ) {
+                        self.cancel_input();
+                    }
                     self.keyboard(&event.logical_key)?
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -814,6 +847,7 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
                 WindowEvent::Focused(false) => {
+                    self.clicks.cancel();
                     self.touches.cancel();
                     self.touch_position = None;
                     if let Some(session) = &mut self.session {
@@ -850,7 +884,7 @@ impl ApplicationHandler<Event> for App {
                                         ((-position.x / scale) as f32, (-position.y / scale) as f32)
                                     }
                                 };
-                                if session.viewer().has_overlay() {
+                                if session.has_overlay() {
                                     let focal = self.mouse_position.unwrap_or((
                                         session.viewer().viewport_size().0 as f32 * 0.5,
                                         session.viewer().viewport_size().1 as f32 * 0.5,
@@ -868,17 +902,22 @@ impl ApplicationHandler<Event> for App {
                                     (position.x / scale) as f32,
                                     (position.y / scale) as f32,
                                 ));
-                                session.pointer_moved(self.mouse_position, now);
+                                self.clicks.moved(self.mouse_position);
+                                session.pointer_moved(self.mouse_position);
                             }
                             WindowEvent::MouseInput {
                                 state: ElementState::Pressed,
                                 button: MouseButton::Right,
                                 ..
                             } => {
+                                self.clicks.cancel();
                                 self.paging.cancel_tail();
                                 session.context_menu(self.mouse_position);
                             }
-                            WindowEvent::CursorLeft { .. } => session.pointer_moved(None, now),
+                            WindowEvent::CursorLeft { .. } => {
+                                self.clicks.cancel();
+                                session.pointer_moved(None);
+                            }
                             WindowEvent::MouseInput {
                                 state,
                                 button: MouseButton::Left,
@@ -887,20 +926,33 @@ impl ApplicationHandler<Event> for App {
                                 if state == ElementState::Pressed {
                                     self.paging.cancel_tail();
                                 }
+                                let click_count = if state == ElementState::Pressed {
+                                    self.clicks
+                                        .press(self.mouse_position, now, clicks::interval())
+                                } else {
+                                    self.clicks.release(now)
+                                };
                                 session.pointer_button(
                                     PointerButtonInput {
                                         pressed: state == ElementState::Pressed,
-                                        click_count: 1,
+                                        click_count,
+                                        extend_selection: self.modifiers.shift_key(),
                                     },
                                     now,
                                 );
                             }
                             WindowEvent::Touch(touch) => {
+                                self.clicks.cancel();
                                 let point = (
                                     (touch.location.x / scale) as f32,
                                     (touch.location.y / scale) as f32,
                                 );
                                 let events = self.touches.input(touch.id, touch.phase, point, now);
+                                if self.touches.is_multi()
+                                    || touch.phase == winit::event::TouchPhase::Cancelled
+                                {
+                                    session.cancel_media_tap();
+                                }
                                 for event in events {
                                     use gestures::Gesture;
                                     match event {
@@ -916,9 +968,8 @@ impl ApplicationHandler<Event> for App {
                                                     self.touch_position.replace(p).unwrap_or(p);
                                                 let captured = session.pan_to(p.0, p.1);
                                                 if !captured
-                                                    && !session.viewer().has_overlay()
-                                                    && session.viewer().pan_axis()
-                                                        == Some(PanAxis::Vertical)
+                                                    && !session.has_overlay()
+                                                    && session.pan_axis() == Some(PanAxis::Vertical)
                                                     && session.settings().reading_mode
                                                         == ReadingMode::Continuous
                                                 {
@@ -936,12 +987,13 @@ impl ApplicationHandler<Event> for App {
                                         Gesture::Tap(p) => {
                                             session.end_pan();
                                             self.paging.cancel_tail();
-                                            if !session.primary_tap(p) {
-                                                session.pointer_moved(Some(p), now);
+                                            if !session.primary_tap_at(p, now) {
+                                                session.pointer_moved(Some(p));
                                                 session.pointer_button(
                                                     PointerButtonInput {
                                                         pressed: true,
                                                         click_count: 1,
+                                                        extend_selection: false,
                                                     },
                                                     now,
                                                 );
@@ -949,13 +1001,14 @@ impl ApplicationHandler<Event> for App {
                                                     PointerButtonInput {
                                                         pressed: false,
                                                         click_count: 1,
+                                                        extend_selection: false,
                                                     },
                                                     now,
                                                 );
                                             }
                                         }
                                         Gesture::End { delta } => {
-                                            let axis = session.viewer().pan_axis();
+                                            let axis = session.pan_axis();
                                             let captured = session.pan_to(point.0, point.1);
                                             session.end_pan();
                                             let delta = if axis == Some(PanAxis::Horizontal) {
@@ -964,7 +1017,7 @@ impl ApplicationHandler<Event> for App {
                                                 delta.1
                                             };
                                             if !captured
-                                                && !session.viewer().has_overlay()
+                                                && !session.has_overlay()
                                                 && session.settings().reading_mode
                                                     == ReadingMode::Paginated
                                                 && delta.abs() >= 40.0
@@ -1003,16 +1056,26 @@ impl ApplicationHandler<Event> for App {
                 self.error(error);
             }
         }
+        let now = self.started.elapsed();
+        if let Some(session) = &mut self.session {
+            session.advance_selection(now);
+        }
+        if let Err(error) = self.pump() {
+            self.error(error);
+        }
+        let deadline = self
+            .touches
+            .deadline()
+            .into_iter()
+            .chain(
+                self.session
+                    .as_ref()
+                    .and_then(|s| s.selection_deadline(now)),
+            )
+            .min();
         let control = if std::mem::take(&mut self.poll_again) {
             ControlFlow::Poll
-        } else if let Some(deadline) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.viewer().next_wakeup())
-            .into_iter()
-            .chain(self.touches.deadline())
-            .min()
-        {
+        } else if let Some(deadline) = deadline {
             ControlFlow::WaitUntil(self.started + deadline)
         } else {
             ControlFlow::Wait

@@ -750,22 +750,39 @@ fn svg_lightbox_zoom_requests_a_higher_resolution_publication_variant() {
             .unwrap();
         service(&book, &mut session);
     }
-    let hit = (0..600).step_by(8).any(|y| {
-        (0..800)
-            .step_by(8)
-            .any(|x| session.primary_tap((x as f32, y as f32)))
-    });
-    assert!(hit, "fixture image must open the lightbox");
-    service(&book, &mut session);
-    session
-        .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+    use flow_publication::document::viewer::{MediaCommand, MediaViewport};
+    let target = (0..600)
+        .step_by(8)
+        .find_map(|y| {
+            (0..800)
+                .step_by(8)
+                .find_map(|x| session.viewer().media_target_at(Some((x as f32, y as f32))))
+        })
+        .expect("fixture image");
+    let id = session
+        .open_media_view(
+            target,
+            MediaViewport {
+                width: 800.0,
+                height: 600.0,
+                density: 1.0,
+            },
+        )
         .unwrap();
+    session.prepare_media_view(id).unwrap();
     service(&book, &mut session);
-    let geometry = session.viewer().lightbox().unwrap().transform().rect();
-    assert!(session.zoom_media(2.0, (400.0, 300.0)));
+    session.prepare_media_view(id).unwrap();
+    let geometry = session.media_view(id).unwrap().image_rect.unwrap();
     session
-        .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+        .media_command(
+            id,
+            MediaCommand::ZoomBy {
+                factor: 2.0,
+                focal: (400.0, 300.0),
+            },
+        )
         .unwrap();
+    session.prepare_media_view(id).unwrap();
     assert!(
         !session
             .take_effects()
@@ -774,18 +791,13 @@ fn svg_lightbox_zoom_requests_a_higher_resolution_publication_variant() {
             .any(|e| matches!(e, SessionEffect::LoadResource(_)))
     );
     assert_eq!(
-        session.viewer().lightbox().unwrap().raster_size(),
+        session.media_view(id).unwrap().raster_size,
         Some((2048, 1024))
     );
-    let zoomed = session.viewer().lightbox().unwrap().transform().rect();
+    let zoomed = session.media_view(id).unwrap().image_rect.unwrap();
     assert_eq!(zoomed.2, geometry.2 * 2.0);
-    session
-        .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
-        .unwrap();
-    assert_eq!(
-        session.viewer().lightbox().unwrap().transform().rect(),
-        zoomed
-    );
+    session.prepare_media_view(id).unwrap();
+    assert_eq!(session.media_view(id).unwrap().image_rect.unwrap(), zoomed);
     assert!(
         !session
             .take_effects()

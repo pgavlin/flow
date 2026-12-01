@@ -459,7 +459,8 @@ impl FontSystem {
         self.cache_budget.evictions = 0;
         stats
     }
-    pub(crate) fn set_cache_budget(&mut self, limit: usize) {
+    /// Bound accounted shaping/glyph cache admission for a standalone text owner.
+    pub fn set_cache_budget(&mut self, limit: usize) {
         self.cache_budget.limit = limit;
         self.glyph_image_cache.budget = limit;
         while self.cache_budget.used > limit {
@@ -488,7 +489,8 @@ impl FontSystem {
         self.shaped_text_cache.clear(&mut self.cache_budget);
         while self.glyph_image_cache.evict(&mut self.cache_budget) {}
     }
-    pub(crate) fn set_plan_capacity(&mut self, capacity: usize) {
+    /// Configure reusable shaping plans for a standalone text owner.
+    pub fn set_plan_capacity(&mut self, capacity: usize) {
         if self.plan_capacity == capacity {
             return;
         }

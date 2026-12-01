@@ -300,6 +300,26 @@ impl ImageCache {
         self.images.get(&key)?.intrinsic
     }
 
+    pub(crate) fn media_failure(
+        &self,
+        request: &ImageRequest,
+    ) -> Option<crate::viewer::MediaFailure> {
+        if let Some(record) = self.svg.records.get(&request.key())
+            && let Some(error) = &record.failure
+        {
+            return Some(crate::viewer::MediaFailure::Preparation(error.to_string()));
+        }
+        self.images.get(&request.key()).and_then(|image| {
+            if image.metadata_request == RequestState::Failed {
+                Some(crate::viewer::MediaFailure::Acquisition { metadata: true })
+            } else if image.pixels_request == RequestState::Failed {
+                Some(crate::viewer::MediaFailure::Acquisition { metadata: false })
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn source_generation(&self, request: &ImageRequest) -> Option<u64> {
         self.images.get(&request.key()).map(|image| image.id)
     }

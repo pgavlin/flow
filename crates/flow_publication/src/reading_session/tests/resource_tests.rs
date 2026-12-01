@@ -604,3 +604,73 @@ fn trimming_cancels_tickets_and_svg_source_keeps_fractional_metadata() {
             .any(|e| matches!(e, SessionEffect::LoadResource(_)))
     );
 }
+
+#[test]
+fn media_notifications_coalesce_across_session_collection_and_close() {
+    use flow_document::viewer::{MediaCommand, MediaViewport, ViewerEffect};
+    let mut session = ReadingSession::new(Settings::default());
+    session.set_background_request_limit(0);
+    session.resize((320, 480));
+    let handle = session
+        .register_publication(single_model("media notifications", false))
+        .unwrap();
+    session.open_target(handle, target("one")).unwrap();
+    let document = pending_document(&mut session);
+    session
+        .provide_document(document.id, import("![figure](cover.svg)"))
+        .unwrap();
+    let metadata = metadata_request(&mut session);
+    let source=br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"><rect width="100" height="80" fill="red"/></svg>"#;
+    session
+        .provide_resource(
+            metadata.id,
+            PreparedResource::ImageSource(flow_document::render::EncodedImage(
+                std::sync::Arc::from(source.as_slice()),
+            )),
+        )
+        .unwrap();
+    let mut pixels = PixelBuffer::new(320, 480, [255; 3]).unwrap();
+    session
+        .render_into(&mut pixels.surface_mut(), 320, 480, 1.0)
+        .unwrap();
+    let media = (0..480)
+        .step_by(2)
+        .find_map(|y| {
+            (0..320)
+                .step_by(2)
+                .find_map(|x| session.viewer().media_target_at(Some((x as f32, y as f32))))
+        })
+        .unwrap();
+    let id = session
+        .open_media_view(
+            media,
+            MediaViewport {
+                width: 320.0,
+                height: 240.0,
+                density: 1.0,
+            },
+        )
+        .unwrap();
+    session.prepare_media_view(id).unwrap();
+    session.take_effects().unwrap();
+    for _ in 0..3 {
+        session
+            .media_command(
+                id,
+                MediaCommand::ZoomBy {
+                    factor: 1.5,
+                    focal: (160.0, 120.0),
+                },
+            )
+            .unwrap();
+        session.collect_viewer_effects().unwrap();
+    }
+    let events = session.take_effects().unwrap();
+    assert_eq!(events.iter().filter(|e|matches!(e,SessionEffect::Viewer(ViewerEffect::MediaViewChanged(candidate)) if *candidate==id)).count(),1);
+    session.media_command(id, MediaCommand::Fit).unwrap();
+    session.collect_viewer_effects().unwrap();
+    session.close_media_view(id).unwrap();
+    let events = session.take_effects().unwrap();
+    assert!(!events.iter().any(|e|matches!(e,SessionEffect::Viewer(ViewerEffect::MediaViewChanged(candidate)) if *candidate==id)));
+    assert_eq!(events.iter().filter(|e|matches!(e,SessionEffect::Viewer(ViewerEffect::MediaViewClosed{id:candidate,..}) if *candidate==id)).count(),1);
+}

@@ -219,3 +219,15 @@ networking, storage policy, configuration parsing, tracing
 subscribers/exporters, progress chrome, catalogs, accounts, downloads, and
 synchronization. The viewer keeps retained state private; publication sessions
 expose only coordinated mutations and an immutable viewer view.
+
+Input crosses this boundary as scoped semantic commands or normalized interaction
+sequences with explicit capture/release/cancellation outcomes. Hosts recognize
+clicks, drags, and gestures; the engine owns document targeting, selection geometry,
+and content overflow. Only an explicit `Unhandled` result permits fallback.
+
+Media inspection uses chrome-free, independently addressed media views backed by
+the same engine image store and registered fonts. Hosts own menus, lightbox chrome,
+focus containment, and modal routing; opening a media view does not disable document
+input. The demo implements its existing minimal lightbox presentation in its host
+adapter. The viewer's input/media API comments describe the scoped operations
+and their lifecycle.

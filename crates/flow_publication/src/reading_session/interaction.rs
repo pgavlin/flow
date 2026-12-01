@@ -1,9 +1,14 @@
 //! Session-owned forwarding of viewer mutations. No mutable viewer escapes.
 use super::*;
+use flow_document::viewer::{
+    CancelReason, DocumentCommand, DocumentInputStart, DocumentInputUpdate, DocumentViewId,
+    InputOutcome, InteractionId, MediaCommand, MediaTarget, MediaViewError, MediaViewId,
+    MediaViewOptions, MediaViewSnapshot, MediaViewport, PointerId,
+};
 use flow_document::{
     pixels::PaintTarget,
     text::{GlyphPositioning, RasterizationOptions},
-    viewer::{PointerButtonInput, ViewerPosition},
+    viewer::ViewerPosition,
 };
 use std::time::Duration;
 
@@ -42,25 +47,10 @@ macro_rules! viewing_operations {
 // These operations do not change document identity, typography, viewport
 // dimensions, or intrinsic resource geometry.
 viewing_operations! {
-    tick(now: Duration) -> ();
-    open_media(resource: flow_document::viewer::ImageRequest, intrinsic: (f32, f32)) -> bool;
-    dismiss_media() -> bool;
-    context_menu(point: Option<(f32, f32)>) -> bool;
-    primary_tap(point: (f32, f32)) -> bool;
-    overlay_key(key: flow_document::lightbox::OverlayKey) -> bool;
-    pan_media(delta: (f32, f32)) -> bool;
-    zoom_media(factor: f32, focal: (f32, f32)) -> bool;
-    reset_media() -> bool;
-    cancel_pending_interaction() -> ();
     request_redraw() -> ();
-    wheel(delta: f32) -> ();
-    wheel_horizontal(delta: f32) -> bool;
     scroll_horizontal(owner: flow_document::overflow::OverflowOwner, delta: f32) -> bool;
     scroll_focused_horizontal(delta: f32) -> bool;
     clear_focus() -> ();
-    begin_pan(x: f32, y: f32) -> ();
-    pan_to(x: f32, y: f32) -> bool;
-    end_pan() -> ();
     scroll_by(delta: f32) -> bool;
     scroll_to(position: f32) -> ();
     set_continuous_scroll_position(position: f32) -> ();
@@ -84,20 +74,45 @@ viewing_operations! {
 macro_rules! font_viewing_operations {
     ($($name:ident($($argument:ident: $ty:ty),*) -> $result:ty;)+) => {
         impl ReadingSession {
-            $(pub fn $name(&mut self, $($argument: $ty),*) -> $result {
+            $(#[doc = concat!("Coordinated counterpart of [`DocumentViewer::", stringify!($name), "`](flow_document::viewer::DocumentViewer::", stringify!($name), "), borrowing the session's font context.")]
+            pub fn $name(&mut self, $($argument: $ty),*) -> $result {
                 self.viewer.with_font_context(&mut self.font_context, |viewer| viewer.$name($($argument),*))
             })+
         }
     };
 }
 font_viewing_operations! {
+    advance_input(id:InteractionId, now:Duration) -> InputOutcome;
+    begin_input(view:DocumentViewId, pointer:PointerId, start:DocumentInputStart) -> InputOutcome;
+    update_input(id:InteractionId, update:DocumentInputUpdate) -> InputOutcome;
+    end_input(id:InteractionId, at:(f32,f32)) -> InputOutcome;
+    cancel_input(id:InteractionId, reason:CancelReason) -> InputOutcome;
+    cancel_inputs(reason:CancelReason) -> ();
+    document_command(view:DocumentViewId, command:DocumentCommand) -> InputOutcome;
+    hover_at(view:DocumentViewId, point:Option<(f32,f32)>) -> InputOutcome;
+    open_media_view(target:MediaTarget, viewport:MediaViewport) -> Result<MediaViewId,MediaViewError>;
+    set_media_viewport(id:MediaViewId, viewport:MediaViewport) -> Result<(),MediaViewError>;
+    set_media_view_options(options:MediaViewOptions) -> Result<(),MediaViewError>;
+    media_command(id:MediaViewId, command:MediaCommand) -> Result<(),MediaViewError>;
+    prepare_media_view(id:MediaViewId) -> Result<(),MediaViewError>;
+    close_media_view(id:MediaViewId) -> Result<(),MediaViewError>;
     toggle_visual_selection() -> ();
     move_visual_selection(direction: isize, vertical: bool) -> ();
-    pointer_button(input: PointerButtonInput, now: Duration) -> ();
-    pointer_moved(position: Option<(f32, f32)>, now: Duration) -> ();
 }
 
 impl ReadingSession {
+    /// Read the current media snapshot; see [`flow_document::viewer::DocumentViewer::media_view`].
+    pub fn media_view(&self, id: MediaViewId) -> Option<MediaViewSnapshot> {
+        self.viewer.media_view(id)
+    }
+    /// Composite prepared pixels only; see [`flow_document::viewer::DocumentViewer::paint_media_content`].
+    pub fn paint_media_content<T: PaintTarget>(
+        &mut self,
+        id: MediaViewId,
+        target: &mut T,
+    ) -> Result<(), MediaViewError> {
+        self.viewer.paint_media_content(id, target)
+    }
     pub fn settings(&self) -> &Settings {
         &self.settings
     }

@@ -34,6 +34,24 @@ Defaults retain the existing budgets. These are accounting checks, not process-w
 memory limits or interruptible execution quotas. Representation limits and separate
 IR-builder limits (such as table rows, cells, and placement work) still apply.
 
+## Input and media views
+
+Hosts translate physical input into `begin_input` / `update_input` / `end_input`
+sequences or `DocumentCommand`s, scoped by an opaque `DocumentViewId`. Explicit
+`InputOutcome`s carry capture/release and distinguish stale/unavailable input from
+unhandled input. Hosts recognize drag and multi-click gestures; the engine retains
+selection and hit-testing semantics. Links activate immediately on a non-drag release.
+
+Image activation emits `InspectMedia`, not an engine-owned modal. Use
+`open_media_view`, `media_command`, `prepare_media_view`, and `paint_media_content`
+for resource-backed fit/pan/zoom content. Immutable snapshots expose loading/failure
+and geometry; hosts draw their own chrome and route modal input. Multiple views
+share existing image budgets, and closing/replacing a document invalidates scoped
+handles. `ReadingSession` forwards coordinated mutations for publication hosts.
+
+See `DocumentViewer`'s input/media API comments and the demo's `presentation.rs`
+for minimal host-owned lightbox chrome.
+
 ## SVG image resources
 
 With `render`, SVG bytes use the [static profile](../../docs/svg.md).

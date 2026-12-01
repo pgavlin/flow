@@ -386,7 +386,7 @@ fn evicted_preparation_is_not_rebuilt_for_metadata_or_cached_rasters() {
 #[test]
 fn authoritative_intrinsic_update_preserves_lightbox_zoom_and_center() {
     let mut transform =
-        crate::lightbox::MediaTransform::new((100.0, 100.0), (400.0, 300.0)).unwrap();
+        crate::media_transform::MediaTransform::new((100.0, 100.0), (400.0, 300.0)).unwrap();
     transform.zoom_by(2.0, (200.0, 150.0));
     transform.pan_by((100.0, 50.0));
     let old = transform.rect();

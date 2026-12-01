@@ -367,3 +367,121 @@ fn replacement_builds_once_and_never_binds_to_the_previous_documents_layout() {
     assert!(viewer.navigation.targets().is_empty());
     assert_eq!(viewer.navigation.construction_work(), (0, 0));
 }
+
+#[test]
+fn links_activate_on_release_for_all_selection_units_but_not_after_drag() {
+    let mut v = reader(parse(
+        "plain words\n\n[linked words](https://example.org/)\n",
+    ));
+    paint(&mut v, 480, 320);
+    let p = (0..320)
+        .step_by(2)
+        .find_map(|y| {
+            (0..480).step_by(2).find_map(|x| {
+                v.navigation_target_at_pointer(x as f32, y as f32)
+                    .map(|_| (x as f32, y as f32))
+            })
+        })
+        .unwrap();
+    v.take_effects();
+    for unit in [
+        SelectionUnit::Character,
+        SelectionUnit::Word,
+        SelectionUnit::Block,
+    ] {
+        let at = p;
+        let InputOutcome::Capture { interaction, .. } = v.begin_input(
+            v.document_view_id().unwrap(),
+            PointerId(0),
+            DocumentInputStart::Primary {
+                at,
+                selection: SelectionIntent {
+                    unit,
+                    extend: false,
+                },
+            },
+        ) else {
+            panic!("expected capture");
+        };
+        assert!(
+            !v.take_effects()
+                .iter()
+                .any(|e| matches!(e, ViewerEffect::FollowLink(_)))
+        );
+        v.end_input(interaction, at);
+        assert!(
+            v.take_effects()
+                .iter()
+                .any(|e| matches!(e, ViewerEffect::FollowLink(_)))
+        );
+        assert!(v.selection().is_none());
+    }
+    let at = p;
+    let InputOutcome::Capture { interaction, .. } = v.begin_input(
+        v.document_view_id().unwrap(),
+        PointerId(0),
+        DocumentInputStart::Primary {
+            at,
+            selection: SelectionIntent {
+                unit: SelectionUnit::Character,
+                extend: false,
+            },
+        },
+    ) else {
+        panic!("expected capture");
+    };
+    let at = (p.0 + 20.0, p.1);
+    v.update_input(interaction, DocumentInputUpdate::DragStarted(at));
+    v.end_input(interaction, at);
+    assert!(
+        !v.take_effects()
+            .iter()
+            .any(|e| matches!(e, ViewerEffect::FollowLink(_)))
+    );
+    assert!(v.selection().is_some());
+}
+
+#[test]
+fn ordinary_text_still_supports_word_and_block_selection_on_press() {
+    let mut v = reader(parse(
+        "plain words\n\n[linked words](https://example.org/)\n",
+    ));
+    paint(&mut v, 480, 320);
+    let line = &v.layout.blocks[0].lines[0];
+    let p = (
+        v.layout_x + line.runs[0].x + 2.0,
+        v.renderer.settings().theme.page_margin + line.y + line.height / 2.0,
+    );
+    let at = p;
+    for (unit, expected) in [
+        (SelectionUnit::Word, "plain"),
+        (SelectionUnit::Block, "plain words"),
+    ] {
+        let InputOutcome::Capture { interaction, .. } = v.begin_input(
+            v.document_view_id().unwrap(),
+            PointerId(0),
+            DocumentInputStart::Primary {
+                at,
+                selection: SelectionIntent {
+                    unit,
+                    extend: false,
+                },
+            },
+        ) else {
+            panic!("expected capture");
+        };
+        assert_eq!(
+            selected_text(v.document.as_ref().unwrap(), v.selection().unwrap())
+                .unwrap()
+                .trim(),
+            expected
+        );
+        v.end_input(interaction, at);
+        assert!(v.selection().is_some());
+        assert!(
+            !v.take_effects()
+                .iter()
+                .any(|e| matches!(e, ViewerEffect::FollowLink(_)))
+        );
+    }
+}

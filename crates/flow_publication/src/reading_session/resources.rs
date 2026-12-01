@@ -181,6 +181,19 @@ impl ReadingSession {
 
     pub(super) fn collect_viewer_effects(&mut self) -> Result<(), ReadingSessionError> {
         self.discard_obsolete_image_requests();
+        let document = self.viewer.document_view_id();
+        self.effects.retain(|effect| match effect {
+            SessionEffect::Viewer(ViewerEffect::InspectMedia { origin, .. }) => {
+                Some(origin.document) == document
+            }
+            SessionEffect::Viewer(ViewerEffect::ContextAvailable(target)) => {
+                Some(target.origin.document) == document
+            }
+            SessionEffect::Viewer(ViewerEffect::MediaViewChanged(id)) => {
+                self.viewer.media_view(*id).is_some()
+            }
+            _ => true,
+        });
         let waiting = std::mem::take(&mut self.deferred_images);
         for (key, image, kind, purpose) in waiting {
             self.request_image(key, image, kind, purpose)?;
@@ -214,6 +227,12 @@ impl ReadingSession {
                         )?;
                     }
                 }
+                ViewerEffect::MediaViewChanged(id)=> {
+                    if self.viewer.media_view(id).is_some() && !self.effects.iter().any(|e|matches!(e,SessionEffect::Viewer(ViewerEffect::MediaViewChanged(other)) if *other==id)) {self.effects.push(SessionEffect::Viewer(ViewerEffect::MediaViewChanged(id)));}
+                },
+                ViewerEffect::MediaViewClosed{id,reason}=> {self.effects.retain(|e|!matches!(e,SessionEffect::Viewer(ViewerEffect::MediaViewChanged(other)) if *other==id));self.effects.push(SessionEffect::Viewer(ViewerEffect::MediaViewClosed{id,reason}));},
+                ViewerEffect::InspectMedia{origin,..} if Some(origin.document)!=document=>(),
+                ViewerEffect::ContextAvailable(target) if Some(target.origin.document)!=document=>(),
                 effect => self.effects.push(SessionEffect::Viewer(effect)),
             }
         }

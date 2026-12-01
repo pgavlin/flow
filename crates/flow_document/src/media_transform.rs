@@ -3,81 +3,43 @@
 //! Coordinates are logical viewport units, independent of decoded pixel density.
 //! Transform changes never allocate image buffers or modify document layout.
 
-use crate::viewer::ImageRequest;
-
-/// Retained overlay state. Pixel upgrades do not change intrinsic geometry.
-#[derive(Clone)]
-pub struct MediaLightbox {
-    pub(crate) resource: ImageRequest,
-    pub(crate) transform: MediaTransform,
-    pub(crate) pixels: Option<std::sync::Arc<crate::images::ImagePixels>>,
-    pub(crate) focus: usize,
-    /// Highest physical-resolution tier already requested during this inspection.
-    pub(crate) requested_axis: u32,
-    pub(crate) source_generation: Option<u64>,
-}
-
-impl MediaLightbox {
-    /// Effective raster currently displayed, independent of intrinsic geometry.
-    pub fn raster_size(&self) -> Option<(u32, u32)> {
-        self.pixels.as_ref().map(|p| (p.width(), p.height()))
-    }
-
-    pub fn resource(&self) -> &ImageRequest {
-        &self.resource
-    }
-
-    pub fn transform(&self) -> &MediaTransform {
-        &self.transform
-    }
-}
-
-/// Normalized keyboard input for transient viewer UI.
-#[derive(Clone, Copy, Debug)]
-pub enum OverlayKey {
-    Escape,
-    Tab { reverse: bool },
-    Activate,
-    Left,
-    Right,
-    Up,
-    Down,
-    ZoomIn,
-    ZoomOut,
-    Reset,
-}
-
-#[derive(Clone)]
-pub(crate) struct MediaMenu {
-    pub resource: ImageRequest,
-    pub intrinsic: (f32, f32),
-    pub position: (f32, f32),
-    pub destination: Option<crate::model::flow::Destination>,
-    pub focus: usize,
-}
-
 /// Maximum magnification relative to fit, independent of image decode budgets.
-pub const MAX_ZOOM: f32 = 32.0;
+pub(crate) const MAX_ZOOM: f32 = 32.0;
 
 /// Bounded transform for a media resource with stable intrinsic dimensions.
 #[derive(Clone, Debug)]
-pub struct MediaTransform {
+pub(crate) struct MediaTransform {
     intrinsic: (f32, f32),
     viewport: (f32, f32),
     zoom: f32,
+    max_zoom: f32,
     pan: (f32, f32),
 }
 
 impl MediaTransform {
     /// Returns `None` for empty or non-finite intrinsic dimensions.
-    pub fn new(intrinsic: (f32, f32), viewport: (f32, f32)) -> Option<Self> {
-        if !positive(intrinsic.0) || !positive(intrinsic.1) {
+    #[cfg(test)]
+    pub(crate) fn new(intrinsic: (f32, f32), viewport: (f32, f32)) -> Option<Self> {
+        Self::with_max_zoom(intrinsic, viewport, MAX_ZOOM)
+    }
+
+    pub(crate) fn with_max_zoom(
+        intrinsic: (f32, f32),
+        viewport: (f32, f32),
+        max_zoom: f32,
+    ) -> Option<Self> {
+        if !positive(intrinsic.0)
+            || !positive(intrinsic.1)
+            || !max_zoom.is_finite()
+            || max_zoom < 1.0
+        {
             return None;
         }
         Some(Self {
             intrinsic,
-            viewport: sanitize_viewport(viewport),
+            viewport: sanitize_viewport(viewport, max_zoom),
             zoom: 1.0,
+            max_zoom,
             pan: (0.0, 0.0),
         })
     }
@@ -104,24 +66,25 @@ impl MediaTransform {
         self.clamp_pan();
     }
 
-    pub fn zoom(&self) -> f32 {
+    pub(crate) fn intrinsic(&self) -> (f32, f32) {
+        self.intrinsic
+    }
+    pub(crate) fn set_max_zoom(&mut self, limit: f32) {
+        self.max_zoom = limit;
+        self.zoom = self.zoom.min(limit);
+        self.clamp_pan();
+    }
+
+    pub(crate) fn zoom(&self) -> f32 {
         self.zoom
     }
 
-    pub fn pan(&self) -> (f32, f32) {
+    pub(crate) fn pan(&self) -> (f32, f32) {
         self.pan
     }
 
-    /// Logical units per intrinsic media unit.
-    pub fn scale(&self) -> f32 {
-        let fit = (self.viewport.0 as f64 / self.intrinsic.0 as f64)
-            .min(self.viewport.1 as f64 / self.intrinsic.1 as f64);
-        // Keep arithmetic finite even for pathological public API inputs.
-        (fit * self.zoom as f64).clamp(f32::MIN_POSITIVE as f64, f32::MAX as f64) as f32
-    }
-
     /// Viewport-space media rectangle `(x, y, width, height)`.
-    pub fn rect(&self) -> (f32, f32, f32, f32) {
+    pub(crate) fn rect(&self) -> (f32, f32, f32, f32) {
         let fit = (self.viewport.0 as f64 / self.intrinsic.0 as f64)
             .min(self.viewport.1 as f64 / self.intrinsic.1 as f64);
         let width = (self.intrinsic.0 as f64 * fit * self.zoom as f64) as f32;
@@ -134,12 +97,12 @@ impl MediaTransform {
         )
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
     }
 
-    pub fn pan_by(&mut self, delta: (f32, f32)) {
+    pub(crate) fn pan_by(&mut self, delta: (f32, f32)) {
         if !delta.0.is_finite() || !delta.1.is_finite() {
             return;
         }
@@ -151,11 +114,11 @@ impl MediaTransform {
     }
 
     /// Magnify about a viewport-space focal point, subject to edge clamping.
-    pub fn zoom_by(&mut self, factor: f32, focal: (f32, f32)) {
+    pub(crate) fn zoom_by(&mut self, factor: f32, focal: (f32, f32)) {
         if !positive(factor) || !focal.0.is_finite() || !focal.1.is_finite() {
             return;
         }
-        let zoom = (self.zoom as f64 * factor as f64).clamp(1.0, MAX_ZOOM as f64) as f32;
+        let zoom = (self.zoom as f64 * factor as f64).clamp(1.0, self.max_zoom as f64) as f32;
         let ratio = zoom as f64 / self.zoom as f64;
         let axis = |point: f32, extent: f32, pan: f32| {
             let offset = point as f64 - extent as f64 * 0.5;
@@ -171,10 +134,10 @@ impl MediaTransform {
     }
 
     /// Preserve relative-to-fit zoom and the image point at viewport center.
-    pub fn resize(&mut self, viewport: (f32, f32)) {
+    pub(crate) fn resize(&mut self, viewport: (f32, f32)) {
         let old_fit = (self.viewport.0 as f64 / self.intrinsic.0 as f64)
             .min(self.viewport.1 as f64 / self.intrinsic.1 as f64);
-        self.viewport = sanitize_viewport(viewport);
+        self.viewport = sanitize_viewport(viewport, self.max_zoom);
         let new_fit = (self.viewport.0 as f64 / self.intrinsic.0 as f64)
             .min(self.viewport.1 as f64 / self.intrinsic.1 as f64);
         let ratio = new_fit / old_fit;
@@ -198,12 +161,12 @@ fn positive(value: f32) -> bool {
     value.is_finite() && value > 0.0
 }
 
-fn sanitize_viewport(size: (f32, f32)) -> (f32, f32) {
-    // Real hosts use far smaller viewports. Limit dimensions so all geometry
-    // remains finite, including magnification and zero-sized suspended windows.
+fn sanitize_viewport(size: (f32, f32), max_zoom: f32) -> (f32, f32) {
+    // Representation safety, not an application viewport policy ceiling.
+    let limit = (f32::MAX as f64 / max_zoom as f64) as f32;
     let axis = |value: f32| {
         if value.is_finite() {
-            value.clamp(1.0, 1_000_000.0)
+            value.clamp(f32::MIN_POSITIVE, limit)
         } else {
             1.0
         }

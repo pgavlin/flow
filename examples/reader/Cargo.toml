@@ -32,6 +32,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 webbrowser = "1"
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["env-filter", "fmt", "registry", "std"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
 wasm-bindgen = "=0.2.129"

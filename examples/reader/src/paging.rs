@@ -34,7 +34,7 @@ impl Paging {
         // A second input can arrive before the redraw after a cached chapter load.
         self.before_paint(session);
         self.cancel_tail();
-        session.cancel_pending_interaction();
+        session.cancel_inputs(flow_publication::document::viewer::CancelReason::Canceled);
         let paginated = session.settings().reading_mode == ReadingMode::Paginated;
         if paginated {
             let (width, height) = session.viewer().viewport_size();
@@ -58,7 +58,7 @@ impl Paging {
         delta: f32,
     ) -> Result<(), ReadingSessionError> {
         if session.settings().reading_mode == ReadingMode::Continuous {
-            session.wheel(delta);
+            session.scroll_by(delta);
             return Ok(());
         }
         // One page per notch/gesture threshold, not one per tiny trackpad event.

@@ -36,6 +36,20 @@ page, backward to the previous document's last page. The title/status shows the
 current document and its local page count, not a whole-book page number.
 Resizing and changing text size repaginate; changing mode preserves the text anchor.
 
+## Input and lightbox ownership
+
+The demo owns input bindings and minimal lightbox chrome in `src/presentation.rs`.
+`src/clicks.rs` supplies desktop multi-click counting (using AppKit's interval on
+macOS), while `src/gestures.rs` normalizes touch gestures. The adapter routes menus
+and modal chrome before content and cancels recognizers on presentation/document
+changes so trailing releases cannot activate the document.
+
+The engine supplies scoped input capture/commands and chrome-free media views,
+including fit/pan/zoom geometry, loading state, and bounded raster selection. The
+44-pixel toolbar is excluded from the media content viewport. Rendering a media
+view does not intrinsically make the document modal; that is demo policy.
+The `DocumentViewer` input/media API comments document the engine contract.
+
 ## SVG images
 
 The reader supplies [static SVG](../../docs/svg.md) bytes through
@@ -88,8 +102,12 @@ its limits. Split fragments share their horizontal offset across pages. Tap foll
 links. Unlinked images open a modal lightbox. For linked images, right-click,
 long-press, two-finger tap, or use the context-menu key/Shift+F10 on the focused
 image and choose **Expand image**; ordinary activation still follows the link.
+Links activate on release without a drag, with no double-click wait. Double-click
+ordinary text to select a word, or triple-click to select a block. The macOS host
+uses the system double-click interval; linked text remains click-to-follow.
 In the lightbox, drag to pan and use wheel/pinch to zoom about the pointer or
-gesture center. Tab cycles Close, Zoom in, Zoom out, and Fit; Enter/Space activates
+gesture center. Double-tap or double-click the image to zoom 2× about that point;
+double-tap/click again to return to fit. Tab cycles Close, Zoom in, Zoom out, and Fit; Enter/Space activates
 the focused control. Arrow keys pan, +/− zoom, 0 resets to fit, and Escape closes.
 The document's selection, reading position, and wide-content offsets are retained.
 Use the URL field to fetch a web location; cross-origin servers must allow

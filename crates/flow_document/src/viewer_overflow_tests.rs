@@ -58,7 +58,7 @@ fn scrolling_only_repaints_and_hit_testing_inverts_the_offset() {
             let composition = Arc::clone(&viewer.composed);
             let pages = Arc::clone(&viewer.pages);
             let count = viewer.pages.pages.len();
-            viewer.pointer_moved(Some((x, y)), Duration::ZERO);
+            viewer.hover_at(viewer.document_view_id().unwrap(), Some((x, y)));
             let before = paint(&mut viewer, 360, 240);
             assert!(viewer.wheel_horizontal(80.0));
             assert_eq!(viewer.horizontal_offset(placement), 80.0);
@@ -116,35 +116,55 @@ fn fragments_share_offsets_but_keyboard_focus_is_fragment_local() {
 }
 
 #[test]
-fn pan_locks_axis_and_never_hands_off_at_limits() {
+fn normalized_pan_keeps_ownership_outside_bounds_and_at_limits() {
     for mode in [ReadingMode::Continuous, ReadingMode::Paginated] {
         let mut viewer = viewer(CODE, mode);
         let p = viewer.visible_horizontal_overflows()[0];
-        let (x, y) = (p.viewport.x + 20.0, p.viewport.y + 10.0);
-        viewer.begin_pan(x, y);
-        assert!(!viewer.pan_to(x - 2.0, y));
-        assert!(viewer.pan_to(x - 80.0, y + 1.0));
-        assert_eq!(viewer.horizontal_offset(p), 80.0);
-        assert!(
-            viewer.pan_to(x - 90.0, y + 200.0),
-            "axis stays locked outside the viewport"
-        );
-        viewer.end_pan();
-        viewer.overflow.scroll(p, f32::MAX);
-        viewer.begin_pan(x, y);
-        assert!(viewer.pan_to(x - 50.0, y));
-        viewer.end_pan();
-        viewer.begin_pan(x, y);
-        assert!(!viewer.pan_to(x + 1.0, y + 20.0));
-        assert!(
-            !viewer.pan_to(x - 100.0, y + 25.0),
-            "vertical lock must not switch axes"
-        );
-        viewer.end_pan();
-        viewer.begin_pan(0.0, 0.0);
-        assert!(
-            !viewer.pan_to(x, y),
-            "gestures starting outside cannot capture overflow"
+        let at = (p.viewport.x + 20.0, p.viewport.y + 10.0);
+        let view = viewer.document_view_id().unwrap();
+        for capped in [false, true] {
+            if capped {
+                viewer.overflow.scroll(p, f32::MAX);
+            }
+            let InputOutcome::Capture { interaction, .. } = viewer.begin_input(
+                view,
+                PointerId(1),
+                DocumentInputStart::Pan {
+                    at,
+                    axis: Axis::Horizontal,
+                },
+            ) else {
+                panic!("overflow captures a normalized horizontal pan");
+            };
+            assert_eq!(
+                viewer.update_input(
+                    interaction,
+                    DocumentInputUpdate::Position((at.0 - 80.0, at.1 + 1.0))
+                ),
+                InputOutcome::Handled
+            );
+            if !capped {
+                assert_eq!(viewer.horizontal_offset(p), 80.0);
+            }
+            assert_eq!(
+                viewer.update_input(
+                    interaction,
+                    DocumentInputUpdate::Position((at.0 - 90.0, at.1 + 200.0))
+                ),
+                InputOutcome::Handled
+            );
+            viewer.end_input(interaction, at);
+        }
+        assert_eq!(
+            viewer.begin_input(
+                view,
+                PointerId(1),
+                DocumentInputStart::Pan {
+                    at: (0.0, 0.0),
+                    axis: Axis::Horizontal
+                }
+            ),
+            InputOutcome::Unhandled
         );
         assert!(viewer.overflow.focused.is_none());
     }
