@@ -13,11 +13,15 @@
   #location { display: flex; gap: 4px; }
   #url { width: 28ch; font: inherit; }
   #status { flex: 1; min-width: 120px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  main { flex: 1; min-height: 0; overflow: hidden; }
-  canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+  main { flex: 1; min-height: 0; overflow: hidden; overscroll-behavior-y: contain; overflow-anchor: none; }
+  #scroll-content { position: relative; height: 100%; overflow: clip; }
+  canvas.document-strip { position: absolute; left: 0; display: none; pointer-events: none; }
+  canvas { position: sticky; top: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 </style>
 <nav aria-label="Reader controls">
   <button id="open" disabled>Open…</button>
+  <button id="svg-demo" disabled>SVG demo</button>
+  <button id="trace-scroll" disabled aria-pressed="false">Trace scroll</button>
   <form id="location"><input id="url" type="url" placeholder="https://… (requires CORS)" aria-label="Web location" required><button disabled>Go</button></form>
   <button data-command="back" disabled>Back</button>
   <button data-command="previous" disabled aria-label="Previous document">←</button>
@@ -28,12 +32,192 @@
   <span id="status" role="status" aria-live="polite">Loading reader…</span>
   <input id="file" type="file" accept=".md,.markdown,.xhtml,.html,.htm,.epub" hidden>
 </nav>
-<main><canvas id="reader" tabindex="0" aria-label="Rendered document; P toggles pagination, arrow keys change pages or documents, Page Up and Page Down scroll or turn pages"></canvas></main>
+<main id="scrollport"><div id="scroll-content"><canvas id="strip-0" class="document-strip" aria-hidden="true"></canvas><canvas id="strip-1" class="document-strip" aria-hidden="true"></canvas><canvas id="reader" tabindex="0" aria-label="Rendered document; P toggles pagination, arrow keys change pages or documents, Page Up and Page Down scroll or turn pages"></canvas></div></main>
 <script type="module">
   // Context gestures are handled by the portable viewer, not the browser menu.
   document.querySelector('#reader').addEventListener('contextmenu', event => event.preventDefault());
-  import init, { command, open_file, open_response, url_request } from './pkg/flow_demo_reader.js';
   const status = document.querySelector('#status');
+  let command, open_file, open_response, url_request, scroll_document;
+  let shouldWriteScrollPosition;
+  const port = document.querySelector('#scrollport');
+  const content = document.querySelector('#scroll-content');
+  const canvas = document.querySelector('#reader');
+  const strips = [document.querySelector('#strip-0'), document.querySelector('#strip-1')];
+  let stripReady = false, stripTop = null, stripHeight = null;
+  globalThis.flowPresentViewport = () => {
+    stripReady = false;
+    for (const strip of strips) strip.style.display = 'none';
+    canvas.style.opacity = '1';
+  };
+  globalThis.flowPresentStrip = (index, top, height) => {
+    const next = strips[index];
+    next.style.top = `${top}px`;
+    next.style.height = `${height}px`;
+    next.style.display = 'block';
+    strips[1 - index].style.display = 'none';
+    stripReady = true;
+    stripTop = top;
+    stripHeight = height;
+    canvas.style.opacity = nativeScroll ? '0' : '1';
+    scrollDiagnostic('strip.present', { scope: scrollScope, top, height });
+  };
+  let scrollScope = 0, scrollSequence = 0, pendingScroll = 0, nativeScroll = false;
+  let engineTop = 0, engineAck = 0, lastScroll = -Infinity;
+  const suppressed = new Set();
+  // Temporary opt-in scheduling diagnostics. No scroll writes or painting are
+  // driven by this RAF loop; it exists only during a bounded capture.
+  let captureId = 0, captureUntil = 0, captureFrame = 0, captureTimer = 0;
+  let paintedTop = null, lastCaptureFlush = 0;
+  const capturing = () => captureUntil > performance.now();
+  function scrollDiagnostic(name, args) {
+    if (capturing()) globalThis.flowTrace('i', `browser.scroll.${name}`, { capture: captureId, ...args });
+  }
+  globalThis.flowScrollDiagnostic = (stage, scope, sequence, position) => {
+    if (stage === 'paint.end') paintedTop = position;
+    scrollDiagnostic(stage, { scope, sequence, position });
+  };
+  function finishCapture() {
+    if (!captureUntil) return;
+    globalThis.flowTrace('i', 'browser.scroll.capture.end', { capture: captureId });
+    captureUntil = 0;
+    cancelAnimationFrame(captureFrame);
+    clearTimeout(captureTimer);
+    document.querySelector('#trace-scroll').setAttribute('aria-pressed', 'false');
+    void flushTrace();
+  }
+  function captureScroll() {
+    finishCapture();
+    captureId++;
+    captureUntil = performance.now() + 15000;
+    document.querySelector('#trace-scroll').setAttribute('aria-pressed', 'true');
+    scrollDiagnostic('capture.begin', { scope: scrollScope, top: port.scrollTop,
+      engine: engineTop, viewport: port.clientHeight, extent: port.scrollHeight });
+    const tick = timestamp => {
+      if (!capturing()) { finishCapture(); return; }
+      scrollDiagnostic('raf', { frame_time: timestamp, scope: scrollScope,
+        sequence: scrollSequence, pending: pendingScroll, top: port.scrollTop,
+        engine: engineTop, painted: paintedTop, strip: stripReady,
+        strip_top: stripTop, strip_height: stripHeight });
+      if (performance.now() - lastCaptureFlush >= 200) {
+        lastCaptureFlush = performance.now();
+        void flushTrace();
+      }
+      captureFrame = requestAnimationFrame(tick);
+    };
+    captureFrame = requestAnimationFrame(tick);
+    captureTimer = setTimeout(finishCapture, 15000);
+  }
+  const viewportHeight = () => {
+    const height = `${port.clientHeight}px`;
+    if (canvas.style.height !== height) canvas.style.height = height;
+  };
+  new ResizeObserver(viewportHeight).observe(port);
+  viewportHeight();
+  // Native acknowledgements and unchanged snapshots never own DOM writebacks.
+  // Navigation/reflow can synchronize offsets, without fighting an active fling.
+  globalThis.flowScrollState = (scope, ack, top, height, enabled) => {
+    const reset = scope !== scrollScope || enabled !== nativeScroll;
+    const writePosition = shouldWriteScrollPosition(reset, engineTop, top, engineAck, ack, pendingScroll);
+    engineAck = ack;
+    if (reset) {
+      globalThis.flowPresentViewport();
+      port.style.overflowY = 'hidden';
+      scrollDiagnostic('writeback', { reason: 'reset', scope, ack, from: port.scrollTop, to: 0 });
+      port.scrollTop = 0;
+      pendingScroll = 0;
+      suppressed.clear();
+    }
+    scrollScope = scope;
+    nativeScroll = enabled;
+    engineTop = top;
+    viewportHeight();
+    const extent = `${enabled ? Math.max(port.clientHeight, height) : port.clientHeight}px`;
+    if (content.style.height !== extent) content.style.height = extent;
+    const overflow = enabled ? 'auto' : 'hidden';
+    const action = enabled ? 'pan-y' : 'none';
+    if (port.style.overflowY !== overflow) port.style.overflowY = overflow;
+    if (canvas.style.touchAction !== action) canvas.style.touchAction = action;
+    if (reset || ack >= pendingScroll) {
+      pendingScroll = 0;
+      const target = enabled ? top : 0;
+      if (writePosition && Math.abs(port.scrollTop - target) > 0.5) {
+        scrollDiagnostic('writeback', { reason: 'sync', scope, ack, from: port.scrollTop, to: target });
+        port.scrollTop = target;
+      }
+    }
+  };
+  port.addEventListener('scroll', () => {
+    if (!nativeScroll || !scroll_document) return;
+    const top = Math.max(0, Math.min(port.scrollTop, port.scrollHeight - port.clientHeight));
+    // Preserve fractional native motion, especially during slow deceleration.
+    // Only discard exact echoes; writeback tolerance remains separate above.
+    scrollDiagnostic('dom', { scope: scrollScope, sequence: scrollSequence + 1,
+      top, raw_top: port.scrollTop, engine: engineTop, pending: pendingScroll,
+      forwarded: top !== engineTop || !!pendingScroll });
+    if (top === engineTop && !pendingScroll) return;
+    lastScroll = performance.now();
+    pendingScroll = ++scrollSequence;
+    scroll_document(scrollScope, pendingScroll, top);
+  }, { passive: true });
+  // A touch that merely stops a fling must not activate an underlying link.
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+    canvas.addEventListener(type, event => {
+      if (type === 'pointerdown' && event.pointerType === 'touch' && nativeScroll
+          && performance.now() - lastScroll < 100) suppressed.add(event.pointerId);
+      if (suppressed.has(event.pointerId)) {
+        event.stopImmediatePropagation();
+        if (type === 'pointerup' || type === 'pointercancel') suppressed.delete(event.pointerId);
+      }
+    }, true);
+  }
+  // Winit's blanket preventDefault is disabled only for native scrolling. Keep
+  // keyboard commands and horizontal overflow from also invoking DOM defaults.
+  canvas.addEventListener('keydown', event => {
+    if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) event.preventDefault();
+  });
+  canvas.addEventListener('wheel', event => {
+    if (!nativeScroll || Math.abs(event.deltaX) > Math.abs(event.deltaY)) event.preventDefault();
+  }, { passive: false });
+  function runtimeError(error) {
+    status.textContent = `Reader error: ${error?.message || error}`;
+    status.style.whiteSpace = 'normal';
+    status.style.overflow = 'visible';
+  }
+  window.addEventListener('error', event => runtimeError(event.error || event.message));
+  window.addEventListener('unhandledrejection', event => runtimeError(event.reason));
+  // The telemetry build calls this sink for existing tracing span entries/exits.
+  // Bound buffering, batch off the input path, and never include document fields.
+  const traceSession = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  let traceQueue = [], traceDropped = 0, traceSending = false, traceDisabled = false;
+  globalThis.flowTrace = (phase, name, args) => {
+    if (traceDisabled) return;
+    if (traceQueue.length >= 2048) { traceDropped++; return; }
+    traceQueue.push({ ph: phase, name, ts: performance.now() * 1000, pid: 1, tid: 1,
+      ...(phase === 'i' ? { s: 't' } : {}), ...(args ? { args } : {}) });
+  };
+  function traceBatch() {
+    return JSON.stringify({ session: traceSession, build: '__FLOW_WEB_BUILD__', time_origin: performance.timeOrigin,
+      user_agent: navigator.userAgent, viewport: [innerWidth, innerHeight, devicePixelRatio],
+      dropped: traceDropped, events: traceQueue.splice(0, 256) });
+  }
+  async function flushTrace() {
+    if (traceSending || !traceQueue.length || traceDisabled) return;
+    traceSending = true;
+    const batch = traceBatch();
+    try {
+      const response = await fetch('/__trace', { method: 'POST', credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' }, body: batch, keepalive: true });
+      if (!response.ok) { traceDisabled = true; traceQueue = []; }
+    } catch { traceDropped += JSON.parse(batch).events.length; }
+    finally { traceSending = false; }
+  }
+  setInterval(flushTrace, 1000);
+  addEventListener('pagehide', () => {
+    if (traceQueue.length && !traceDisabled) {
+      const batch = traceBatch();
+      navigator.sendBeacon('/__trace', new Blob([batch], { type: 'application/json' }));
+    }
+  });
   const file = document.querySelector('#file');
   let request = 0;
   let fetching;
@@ -65,9 +249,52 @@
     return bytes;
   }
   try {
-    await init();
+    ({ shouldWriteScrollPosition } = await import('./pkg/__FLOW_WEB_BUILD__/scroll-sync.mjs'));
+    // The build publishes matching JS/WASM into one immutable asset directory.
+    const bindings = await import('./pkg/__FLOW_WEB_BUILD__/flow_demo_reader.js');
+    ({ command, open_file, open_response, url_request, scroll_document } = bindings);
+    await bindings.default();
     for (const button of document.querySelectorAll('button')) button.disabled = false;
+    document.querySelector('#trace-scroll').onclick = captureScroll;
     document.querySelector('#open').onclick = () => file.click();
+    document.querySelector('#svg-demo').onclick = async () => {
+      const token = nextRequest();
+      fetching = new AbortController();
+      const controller = fetching;
+      const timeout = setTimeout(() => controller.abort(), 30000);
+      status.textContent = 'Opening SVG demo…';
+      try {
+        const response = await fetch('./svg-demo.svg', { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const svg = await boundedBody(response);
+        // Embed the bundled vector source, not browser-rendered pixels. The
+        // engine acquires, validates, retains, and rasterizes this SVG normally.
+        const encoded = btoa(Array.from(svg, byte => String.fromCharCode(byte)).join(''));
+        const markdown = `# SVG & lightbox demo
+
+Tap the diagram to open the lightbox. Double-tap or pinch to zoom; drag to pan.
+
+![Flow SVG: connected stages, a clipped gradient, and translucent circles](data:image/svg+xml;base64,${encoded})
+
+## Look closer
+
+This is SVG rendered by Flow, not an HTML image element. It demonstrates CSS,
+registered fonts, arrow markers, gradients, clipping, and group opacity.
+
+In the lightbox, use **+**, **−**, and **Fit**, or double-tap the image to toggle
+between fit and 2× zoom. **Close** returns to this document. On desktop, the
+mouse wheel zooms, dragging pans, and Escape closes the lightbox.
+
+Try the **Paginated** button too—the same image can be inspected in either mode.
+`;
+        if (token === request) {
+          open_file('SVG demo.md', new TextEncoder().encode(markdown));
+          document.querySelector('#reader').focus();
+        }
+      } catch (error) {
+        if (token === request) status.textContent = `Cannot open SVG demo: ${error.message}`;
+      } finally { clearTimeout(timeout); }
+    };
     for (const button of document.querySelectorAll('[data-command]')) button.onclick = () => {
       command(button.dataset.command);
       document.querySelector('#reader').focus();

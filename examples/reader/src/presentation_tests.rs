@@ -89,17 +89,35 @@ fn host_pan_slop_and_axis_lock_do_not_belong_to_the_engine() {
     let (_, mut session, _, _) = setup(false, ReadingMode::Continuous);
     let before = session.viewer().continuous_scroll_metrics().unwrap().0;
     session.begin_pan(240.0, 280.0);
-    assert!(!session.pan_to(238.0, 280.0));
+    assert!(!session.pan_to_with_scroll_policy(238.0, 280.0, false));
     assert_eq!(session.pan_axis(), None);
-    session.pan_to(160.0, 281.0);
+    session.pan_to_with_scroll_policy(160.0, 281.0, false);
     assert_eq!(session.pan_axis(), Some(PanAxis::Horizontal));
-    session.pan_to(150.0, 480.0);
+    session.pan_to_with_scroll_policy(150.0, 480.0, false);
     assert_eq!(session.pan_axis(), Some(PanAxis::Horizontal));
     assert_eq!(
         session.viewer().continuous_scroll_metrics().unwrap().0,
         before
     );
     session.end_pan();
+}
+
+#[test]
+fn native_vertical_policy_does_not_also_scroll_the_document() {
+    let (_, mut session, _, _) = setup(false, ReadingMode::Continuous);
+    let before = session.viewer().continuous_scroll_metrics().unwrap().0;
+    session.begin_pan(240.0, 280.0);
+    assert!(session.pan_to_with_scroll_policy(240.0, 150.0, true));
+    session.end_pan();
+    assert_eq!(
+        session.viewer().continuous_scroll_metrics().unwrap().0,
+        before
+    );
+    // The native/desktop policy continues to deliver the identical drag.
+    session.begin_pan(240.0, 280.0);
+    assert!(session.pan_to_with_scroll_policy(240.0, 150.0, false));
+    session.end_pan();
+    assert!(session.viewer().continuous_scroll_metrics().unwrap().0 > before);
 }
 
 fn service(book: &Book, s: &mut DemoSession) {

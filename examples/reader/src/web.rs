@@ -8,6 +8,99 @@ use winit::{
 };
 
 thread_local! { static PROXY: RefCell<Option<EventLoopProxy<Event>>> = const { RefCell::new(None) }; }
+thread_local! {
+    static SCROLL: RefCell<(Option<flow_publication::document::viewer::DocumentViewId>, u32, u32, bool)> = const { RefCell::new((None, 0, 0, false)) };
+}
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = globalThis, js_name = flowScrollState)]
+    fn publish_scroll(scope: u32, ack: u32, top: f32, height: f32, enabled: bool);
+    #[wasm_bindgen(js_namespace = globalThis, js_name = flowPresentStrip)]
+    fn show_strip(index: u32, top: f32, height: f32);
+    #[wasm_bindgen(js_namespace = globalThis, js_name = flowPresentViewport)]
+    fn show_viewport();
+}
+#[cfg(feature = "telemetry")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = globalThis, js_name = flowScrollDiagnostic)]
+    fn emit_scroll_diagnostic(stage: &str, scope: u32, sequence: u32, position: f32);
+}
+/// Diagnostic-only numeric metadata; the JS sink discards it outside captures.
+pub fn trace_scroll(stage: &str, scope: u32, sequence: u32, position: f32) {
+    #[cfg(feature = "telemetry")]
+    emit_scroll_diagnostic(stage, scope, sequence, position);
+    #[cfg(not(feature = "telemetry"))]
+    let _ = (stage, scope, sequence, position);
+}
+pub fn trace_paint(stage: &str, position: f32) {
+    let (scope, sequence) = SCROLL.with(|state| {
+        let state = state.borrow();
+        (state.1, state.2)
+    });
+    trace_scroll(stage, scope, sequence, position);
+}
+
+pub fn scroll_scope() -> u32 {
+    SCROLL.with(|state| state.borrow().1)
+}
+pub fn native_scroll_active() -> bool {
+    SCROLL.with(|state| state.borrow().3)
+}
+pub fn scroll_is_current(scope: u32) -> bool {
+    SCROLL.with(|state| {
+        let state = state.borrow();
+        state.1 == scope && state.3
+    })
+}
+pub fn acknowledge_scroll(scope: u32, sequence: u32) {
+    SCROLL.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.1 == scope {
+            state.2 = sequence;
+        }
+    });
+}
+/// Publish geometry only after engine preparation; DOM offsets are an input
+/// projection, not a second document layout or persistent reading-state owner.
+pub fn sync_scroll(
+    window: &winit::window::Window,
+    view: Option<flow_publication::document::viewer::DocumentViewId>,
+    metrics: Option<(f32, f32)>,
+    enabled: bool,
+) {
+    use winit::platform::web::WindowExtWebSys;
+    let enabled = enabled && view.is_some() && metrics.is_some();
+    let (scope, ack) = SCROLL.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.0 != view || state.3 != enabled {
+            *state = (view, state.1.wrapping_add(1), 0, enabled);
+        }
+        (state.1, state.2)
+    });
+    window.set_prevent_default(!enabled);
+    let (top, height) = metrics.unwrap_or_default();
+    publish_scroll(scope, ack, top, height, enabled);
+}
+#[wasm_bindgen]
+pub fn scroll_document(scope: u32, sequence: u32, position: f32) {
+    let view = SCROLL.with(|state| {
+        let state = state.borrow();
+        (state.1 == scope && state.3 && position.is_finite())
+            .then_some(state.0)
+            .flatten()
+    });
+    if let Some(view) = view {
+        trace_scroll("wasm.enqueue", scope, sequence, position);
+        send(Event::BrowserScroll {
+            view,
+            scope,
+            sequence,
+            position,
+        });
+    }
+}
+
 pub fn set_proxy(proxy: EventLoopProxy<Event>) {
     PROXY.with(|slot| *slot.borrow_mut() = Some(proxy));
 }
@@ -85,6 +178,96 @@ pub fn url_request(url: &str) -> Result<UrlRequest, JsValue> {
     crate::book::url_request(url)
         .map(UrlRequest)
         .map_err(|error| JsValue::from_str(&format!("{error:#}")))
+}
+
+/// Browser-only presentation of the engine's tightly packed, straight-alpha RGBA.
+/// Native hosts retain softbuffer; the browser must not round-trip through XRGB.
+pub struct CanvasPresenter {
+    canvas: web_sys::HtmlCanvasElement,
+    context: web_sys::CanvasRenderingContext2d,
+    strips: [(
+        web_sys::HtmlCanvasElement,
+        web_sys::CanvasRenderingContext2d,
+    ); 2],
+    front: usize,
+}
+impl CanvasPresenter {
+    pub fn new() -> Result<Self> {
+        let (canvas, context) = Self::surface("reader")?;
+        Ok(Self {
+            canvas,
+            context,
+            strips: [Self::surface("strip-0")?, Self::surface("strip-1")?],
+            front: 0,
+        })
+    }
+    fn surface(
+        id: &str,
+    ) -> Result<(
+        web_sys::HtmlCanvasElement,
+        web_sys::CanvasRenderingContext2d,
+    )> {
+        let canvas = document()?
+            .get_element_by_id(id)
+            .ok_or_else(|| anyhow!("Missing reader canvas"))?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .map_err(|_| anyhow!("Invalid reader canvas"))?;
+        let context = canvas
+            .get_context("2d")
+            .map_err(|error| anyhow!("Cannot acquire canvas context: {error:?}"))?
+            .ok_or_else(|| anyhow!("Canvas 2D is unavailable"))?
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .map_err(|_| anyhow!("Invalid canvas context"))?;
+        Ok((canvas, context))
+    }
+
+    pub fn present(&self, pixels: &flow_publication::document::pixels::PixelBuffer) -> Result<()> {
+        Self::present_on(&self.canvas, &self.context, pixels)?;
+        show_viewport();
+        Ok(())
+    }
+    pub fn present_strip(
+        &mut self,
+        pixels: &flow_publication::document::pixels::PixelBuffer,
+        top: f32,
+        height: f32,
+    ) -> Result<()> {
+        let back = 1 - self.front;
+        Self::present_on(&self.strips[back].0, &self.strips[back].1, pixels)?;
+        show_strip(back as u32, top, height);
+        self.front = back;
+        Ok(())
+    }
+    fn present_on(
+        canvas: &web_sys::HtmlCanvasElement,
+        context: &web_sys::CanvasRenderingContext2d,
+        pixels: &flow_publication::document::pixels::PixelBuffer,
+    ) -> Result<()> {
+        use flow_publication::document::pixels::PixelFormat;
+        ensure!(
+            pixels.format() == PixelFormat::Rgba8888,
+            "Canvas requires RGBA pixels"
+        );
+        // Setting either dimension resets the canvas. Only resize when needed;
+        // CSS size and input coordinates remain logical, independently of density.
+        if canvas.width() != pixels.width() {
+            canvas.set_width(pixels.width());
+        }
+        if canvas.height() != pixels.height() {
+            canvas.set_height(pixels.height());
+        }
+        // Consume this view synchronously, without retaining it across buffer
+        // mutation or WASM memory growth. No intermediate Rust framebuffer.
+        let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+            wasm_bindgen::Clamped(pixels.pixels()),
+            pixels.width(),
+            pixels.height(),
+        )
+        .map_err(|error| anyhow!("Cannot create canvas image: {error:?}"))?;
+        context
+            .put_image_data(&image, 0.0, 0.0)
+            .map_err(|error| anyhow!("Cannot present canvas image: {error:?}"))
+    }
 }
 
 fn ensure_size(size: usize) -> Result<()> {

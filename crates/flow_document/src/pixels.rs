@@ -294,10 +294,17 @@ impl<'a> PixelSurface<'a> {
     pub fn clear(&mut self, color: [u8; 3]) {
         let pixel = self.packed_color(color);
         let row_bytes = self.width as usize * BYTES_PER_PIXEL;
-        for y in 0..self.height as usize {
-            let start = y * self.stride;
-            for target in self.pixels[start..start + row_bytes].chunks_exact_mut(4) {
-                target.copy_from_slice(&pixel);
+        if row_bytes > 0 && self.height > 0 {
+            if self.stride == row_bytes {
+                fill_pixel_pattern(&mut self.pixels[..row_bytes * self.height as usize], pixel);
+            } else {
+                // Borrowed targets may have padding, including an unpadded last
+                // row. Fill one scanline, then copy only its visible bytes.
+                fill_pixel_pattern(&mut self.pixels[..row_bytes], pixel);
+                for y in 1..self.height as usize {
+                    let (previous, next) = self.pixels.split_at_mut(y * self.stride);
+                    next[..row_bytes].copy_from_slice(&previous[..row_bytes]);
+                }
             }
         }
         self.origin = (0, 0);
@@ -738,6 +745,25 @@ define_blend_mask_block!(blend_mask_block_8, MASK_BLOCK_PIXELS, MASK_BLOCK_BYTES
 define_blend_mask_block!(blend_mask_block_4, 4, 16);
 define_blend_mask_block!(blend_mask_block_2, 2, 8);
 
+/// Fill a nonempty whole-pixel slice using bulk memory operations rather than
+/// one four-byte copy per pixel. Doubling the initialized prefix handles any
+/// opaque color without scratch storage or alignment assumptions.
+fn fill_pixel_pattern(pixels: &mut [u8], pixel: [u8; 4]) {
+    debug_assert!(!pixels.is_empty() && pixels.len().is_multiple_of(BYTES_PER_PIXEL));
+    if pixel == [255; 4] {
+        pixels.fill(255);
+        return;
+    }
+    pixels[..BYTES_PER_PIXEL].copy_from_slice(&pixel);
+    let mut filled = BYTES_PER_PIXEL;
+    while filled < pixels.len() {
+        let count = filled.min(pixels.len() - filled);
+        let (source, target) = pixels.split_at_mut(filled);
+        target[..count].copy_from_slice(&source[..count]);
+        filled += count;
+    }
+}
+
 #[inline(always)]
 fn divide_255_rounded(value: u16) -> u8 {
     let value = value + 128;
@@ -752,6 +778,55 @@ fn blend_channel(source: u8, destination: u8, alpha: u32, inverse: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_clear_matches_scalar_for_formats_padding_empty_and_unaligned_storage() {
+        for format in [PixelFormat::Rgba8888, PixelFormat::Bgra8888] {
+            for color in [[255; 3], [0; 3], [24; 3], [1, 2, 3]] {
+                let pixel = match format {
+                    PixelFormat::Rgba8888 => [color[0], color[1], color[2], 255],
+                    PixelFormat::Bgra8888 => [color[2], color[1], color[0], 255],
+                };
+                for width in [0, 1, 2, 3, 7, 33] {
+                    for height in [0, 1, 2, 5] {
+                        for padding in [0, 1, 4, 13] {
+                            let row_bytes = width as usize * 4;
+                            let stride = row_bytes + padding;
+                            let required = if height == 0 {
+                                0
+                            } else {
+                                (height as usize - 1) * stride + row_bytes
+                            };
+                            for offset in [0, 1, 3] {
+                                let mut actual = vec![0xaa; offset + required + 9];
+                                let mut expected = actual.clone();
+                                for y in 0..height as usize {
+                                    for x in 0..width as usize {
+                                        let start = offset + y * stride + x * 4;
+                                        expected[start..start + 4].copy_from_slice(&pixel);
+                                    }
+                                }
+                                let mut surface = PixelSurface::new(
+                                    &mut actual[offset..offset + required],
+                                    width,
+                                    height,
+                                    stride,
+                                    format,
+                                )
+                                .unwrap();
+                                surface.origin = (9, -7);
+                                surface.clip = (2, 2, 2, 2);
+                                surface.clear(color);
+                                assert_eq!(surface.origin, (0, 0));
+                                assert_eq!(surface.clip, (0, 0, width as i32, height as i32));
+                                assert_eq!(actual, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn resize_reuses_storage_when_dimensions_are_unchanged() {

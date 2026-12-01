@@ -592,6 +592,13 @@ impl DemoSession {
         self.axis
     }
     pub fn pan_to(&mut self, x: f32, y: f32) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        let native_vertical = crate::web::native_scroll_active();
+        #[cfg(not(target_arch = "wasm32"))]
+        let native_vertical = false;
+        self.pan_to_with_scroll_policy(x, y, native_vertical)
+    }
+    fn pan_to_with_scroll_policy(&mut self, x: f32, y: f32, native_vertical: bool) -> bool {
         let Some((origin, previous)) = self.pan else {
             return false;
         };
@@ -608,7 +615,9 @@ impl DemoSession {
             } else {
                 PanAxis::Vertical
             });
-            if let Some(view) = self.inner.viewer().document_view_id() {
+            if (!native_vertical || self.axis != Some(PanAxis::Vertical))
+                && let Some(view) = self.inner.viewer().document_view_id()
+            {
                 let axis = if self.axis == Some(PanAxis::Horizontal) {
                     Axis::Horizontal
                 } else {
@@ -622,6 +631,9 @@ impl DemoSession {
                     self.pan_capture = Some(interaction);
                 }
             }
+        }
+        if native_vertical && self.axis == Some(PanAxis::Vertical) {
+            return true;
         }
         if let Some(id) = self.pan_capture {
             self.inner
@@ -639,6 +651,15 @@ impl DemoSession {
         }
         self.pan = None;
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn prepare_strip_scene(&mut self, width: u32, height: u32) -> bool {
+        if self.size != (width, height) {
+            self.cancel_pending_interaction();
+        }
+        self.size = (width, height);
+        self.inner.prepare_continuous_scene(width, height)
+    }
+
     pub fn render_into<T: PaintTarget>(
         &mut self,
         target: &mut T,

@@ -14,6 +14,8 @@ use presentation::{PanAxis, PointerButtonInput};
 mod telemetry;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_strip;
 
 use anyhow::{Result, anyhow, ensure};
 use backend::{Backend, Job, Response};
@@ -27,7 +29,9 @@ use flow_publication::{
         LoadFailure, NavigationState, ReadingSession, ReadingSessionError, RequestId, SessionEffect,
     },
 };
-use std::{num::NonZeroU32, rc::Rc, sync::Arc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::num::NonZeroU32;
+use std::{rc::Rc, sync::Arc};
 use web_time::Instant;
 use winit::{
     application::ApplicationHandler,
@@ -63,12 +67,25 @@ enum Event {
     },
     #[cfg(target_arch = "wasm32")]
     Run(backend::QueuedJob),
+    #[cfg(target_arch = "wasm32")]
+    BrowserScroll {
+        view: flow_publication::document::viewer::DocumentViewId,
+        scope: u32,
+        sequence: u32,
+        position: f32,
+    },
 }
 
 struct Display {
     // Drop the surface before its context/window.
+    #[cfg(not(target_arch = "wasm32"))]
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+    #[cfg(not(target_arch = "wasm32"))]
     _context: softbuffer::Context<Rc<Window>>,
+    #[cfg(target_arch = "wasm32")]
+    canvas: web::CanvasPresenter,
+    #[cfg(target_arch = "wasm32")]
+    strip: Option<web_strip::Strip>,
     window: Rc<Window>,
     pixels: PixelBuffer,
 }
@@ -202,6 +219,8 @@ impl App {
         }
         self.requested_generation = self.requested_generation.checked_add(1)?;
         self.opening = true;
+        #[cfg(target_arch = "wasm32")]
+        self.sync_browser_scroll();
         #[cfg(feature = "telemetry")]
         {
             self.pending_first_paint = Some((self.requested_generation, Instant::now()));
@@ -222,7 +241,23 @@ impl App {
         }
         result
     }
+    #[cfg(target_arch = "wasm32")]
+    fn sync_browser_scroll(&self) {
+        if let Some(display) = &self.display {
+            let session = self.session.as_ref();
+            web::sync_scroll(
+                &display.window,
+                session.and_then(|s| s.viewer().document_view_id()),
+                session.and_then(|s| s.viewer().continuous_scroll_metrics()),
+                !self.opening && session.is_some_and(|s| !s.has_overlay()),
+            );
+        }
+    }
     fn cancel_input(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(display) = &self.display {
+            web::sync_scroll(&display.window, None, None, false);
+        }
         self.touches.cancel();
         self.clicks.cancel();
         self.touch_position = None;
@@ -357,6 +392,8 @@ impl App {
                 self.fail(id, error.to_string());
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        self.sync_browser_scroll();
         Ok(())
     }
     fn fail(&mut self, id: RequestId, error: String) {
@@ -487,11 +524,96 @@ impl App {
         web::open_external(url.as_str())?;
         Ok(())
     }
+    #[cfg(target_arch = "wasm32")]
+    fn paint_strip(&mut self) -> Result<bool> {
+        let (Some(display), Some(session)) = (&mut self.display, &mut self.session) else {
+            return Ok(false);
+        };
+        if self.opening
+            || session.has_overlay()
+            || session.settings().reading_mode != ReadingMode::Continuous
+        {
+            display.strip = None;
+            return Ok(false);
+        }
+        let (width, height) = viewport(&display.window);
+        let scale = render_scale(&display.window);
+        if !session.prepare_strip_scene(width, height) {
+            display.strip = None;
+            return Ok(false);
+        }
+        self.paging.before_paint(session);
+        let Some((position, extent)) = session.viewer().continuous_scroll_metrics() else {
+            return Ok(false);
+        };
+        web::sync_scroll(
+            &display.window,
+            session.viewer().document_view_id(),
+            Some((position, extent)),
+            true,
+        );
+        let key = web_strip::Key {
+            scope: web::scroll_scope(),
+            revisions: session.viewer().revisions(),
+            width,
+            viewport: height,
+            scale,
+            extent,
+        };
+        if display
+            .strip
+            .is_some_and(|strip| strip.reusable(key, position))
+        {
+            return Ok(true);
+        }
+        let Some(mut strip) = web_strip::Strip::plan(key, position) else {
+            display.strip = None;
+            return Ok(false);
+        };
+        let (raster_width, raster_height) =
+            flow_publication::document::render::render_surface_size(
+                width as f32,
+                strip.height,
+                scale,
+            )?;
+        display.pixels.resize(raster_width, raster_height)?;
+        {
+            let _render = telemetry::phase_span!(
+                "flow.reader.render",
+                width = width as u64,
+                height = strip.height as u64
+            );
+            web::trace_paint("paint.begin", position);
+            session.render_continuous_region_into(
+                &mut display.pixels.surface_mut(),
+                width,
+                strip.top,
+                strip.height,
+                scale,
+            )?;
+        }
+        let _present = telemetry::phase_span!("flow.reader.present");
+        display
+            .canvas
+            .present_strip(&display.pixels, strip.top, strip.height)?;
+        strip.key.revisions = session.viewer().revisions();
+        strip.key.revisions.position = 0;
+        display.strip = Some(strip);
+        web::trace_paint("paint.end", position);
+        Ok(true)
+    }
     fn paint(&mut self) -> Result<()> {
+        let _span = telemetry::phase_span!("flow.reader.paint", generation = self.generation);
+        #[cfg(target_arch = "wasm32")]
+        if self.paint_strip()? {
+            #[cfg(feature = "telemetry")]
+            self.record_first_content();
+            self.reading_status();
+            return self.pump();
+        }
         let Some(display) = &mut self.display else {
             return Ok(());
         };
-        let _span = telemetry::phase_span!("flow.reader.paint", generation = self.generation);
         let (logical_width, logical_height) = viewport(&display.window);
         let scale = render_scale(&display.window);
         let (raster_width, raster_height) =
@@ -502,8 +624,7 @@ impl App {
             )?;
         #[cfg(not(target_arch = "wasm32"))]
         let size = display.window.inner_size();
-        #[cfg(target_arch = "wasm32")]
-        let size = winit::dpi::PhysicalSize::new(raster_width, raster_height);
+        #[cfg(not(target_arch = "wasm32"))]
         let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
         else {
@@ -513,13 +634,14 @@ impl App {
             u64::from(raster_width) * u64::from(raster_height) <= 16 * 1024 * 1024,
             "Window exceeds demo's 16 megapixel limit"
         );
+        #[cfg(not(target_arch = "wasm32"))]
         display
             .surface
             .resize(width, height)
             .map_err(|error| anyhow!("{error}"))?;
-        display
-            .pixels
-            .resize_and_clear(raster_width, raster_height, [255; 3])?;
+        // Document and media rendering clear their own targets. Only allocate
+        // here; clearing again adds a full-frame pixel pass before every paint.
+        display.pixels.resize(raster_width, raster_height)?;
         if let Some(session) = &mut self.session
             && session.viewer().has_document()
         {
@@ -531,27 +653,53 @@ impl App {
                 width = logical_width as u64,
                 height = logical_height as u64
             );
+            #[cfg(target_arch = "wasm32")]
+            if let Some((position, _)) = session.viewer().continuous_scroll_metrics() {
+                web::trace_paint("paint.begin", position);
+            }
             session.render_into(
                 &mut display.pixels.surface_mut(),
                 logical_width,
                 logical_height,
                 scale,
             )?;
+        } else {
+            display.pixels.surface_mut().clear([255; 3]);
         }
         let _present = telemetry::phase_span!("flow.reader.present");
-        let mut buffer = display
-            .surface
-            .buffer_mut()
-            .map_err(|error| anyhow!("{error}"))?;
-        pack_pixels(&display.pixels, &mut buffer, size.width as usize);
-        buffer.present().map_err(|error| anyhow!("{error}"))?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            display.canvas.present(&display.pixels)?;
+            if let Some((position, _)) = self
+                .session
+                .as_ref()
+                .and_then(|s| s.viewer().continuous_scroll_metrics())
+            {
+                web::trace_paint("paint.end", position);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut buffer = display
+                .surface
+                .buffer_mut()
+                .map_err(|error| anyhow!("{error}"))?;
+            pack_pixels(&display.pixels, &mut buffer, size.width as usize);
+            buffer.present().map_err(|error| anyhow!("{error}"))?;
+        }
         #[cfg(feature = "telemetry")]
         drop(_present);
         #[cfg(feature = "telemetry")]
+        self.record_first_content();
+        self.reading_status();
+        self.pump()
+    }
+    #[cfg(feature = "telemetry")]
+    fn record_first_content(&mut self) {
         if self
             .session
             .as_ref()
-            .is_some_and(|session| session.viewer().has_document())
+            .is_some_and(|s| s.viewer().has_document())
             && self
                 .pending_first_paint
                 .as_ref()
@@ -568,8 +716,6 @@ impl App {
                     .map(|time| time.elapsed().as_secs_f64() * 1000.0)
             );
         }
-        self.reading_status();
-        self.pump()
     }
     fn keyboard(&mut self, key: &Key) -> Result<()> {
         let command = self.modifiers.control_key() || self.modifiers.super_key();
@@ -703,15 +849,26 @@ impl ApplicationHandler<Event> for App {
             #[cfg(target_arch = "wasm32")]
             let attributes = web::window_attributes(attributes)?;
             let window = Rc::new(event_loop.create_window(attributes)?);
+            #[cfg(not(target_arch = "wasm32"))]
             let context =
                 softbuffer::Context::new(window.clone()).map_err(|error| anyhow!("{error}"))?;
+            #[cfg(not(target_arch = "wasm32"))]
             let surface = softbuffer::Surface::new(&context, window.clone())
                 .map_err(|error| anyhow!("{error}"))?;
             Ok(Display {
+                #[cfg(not(target_arch = "wasm32"))]
                 surface,
+                #[cfg(not(target_arch = "wasm32"))]
                 _context: context,
+                #[cfg(target_arch = "wasm32")]
+                canvas: web::CanvasPresenter::new()?,
+                #[cfg(target_arch = "wasm32")]
+                strip: None,
                 window,
+                #[cfg(not(target_arch = "wasm32"))]
                 pixels: PixelBuffer::default(),
+                #[cfg(target_arch = "wasm32")]
+                pixels: PixelBuffer::with_format(PixelFormat::Rgba8888),
             })
         })();
         match result {
@@ -772,6 +929,38 @@ impl ApplicationHandler<Event> for App {
             }
             #[cfg(target_arch = "wasm32")]
             Event::Command(command) => self.command(command),
+            #[cfg(target_arch = "wasm32")]
+            Event::BrowserScroll {
+                view,
+                scope,
+                sequence,
+                position,
+            } => {
+                web::trace_scroll("wasm.receive", scope, sequence, position);
+                if web::scroll_is_current(scope)
+                    && !self.opening
+                    && let Some(session) = &mut self.session
+                    && session.viewer().document_view_id() == Some(view)
+                    && !session.has_overlay()
+                    && session.settings().reading_mode == ReadingMode::Continuous
+                {
+                    web::acknowledge_scroll(scope, sequence);
+                    session.set_continuous_scroll_position(position);
+                    web::trace_scroll(
+                        "wasm.applied",
+                        scope,
+                        sequence,
+                        session
+                            .viewer()
+                            .continuous_scroll_metrics()
+                            .map_or(position, |m| m.0),
+                    );
+                } else {
+                    web::trace_scroll("wasm.rejected", scope, sequence, position);
+                }
+                self.redraw();
+                self.pump()
+            }
             #[cfg(target_arch = "wasm32")]
             Event::OpenResponse {
                 url,
@@ -894,7 +1083,13 @@ impl ApplicationHandler<Event> for App {
                                 } else if x.abs() > y.abs() && session.wheel_horizontal(x) {
                                     self.paging.cancel_tail();
                                 } else {
-                                    self.paging.wheel(session, y)?;
+                                    #[cfg(target_arch = "wasm32")]
+                                    let native = web::native_scroll_active() && y.abs() >= x.abs();
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let native = false;
+                                    if !native {
+                                        self.paging.wheel(session, y)?;
+                                    }
                                 }
                             }
                             WindowEvent::CursorMoved { position, .. } => {
@@ -1104,6 +1299,7 @@ fn render_scale(window: &Window) -> f32 {
     }
     window.scale_factor() as f32
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn pack_pixels(source: &PixelBuffer, destination: &mut [u32], width: usize) {
     // Integer logical viewports can require a raster one pixel larger than a
     // native window at fractional/retina scales. Crop rows, never flatten strides.

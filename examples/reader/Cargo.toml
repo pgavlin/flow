@@ -11,7 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# Desktop timing output; subscriber/export policy stays in this host.
+# Phase collection; subscriber/export policy stays in this host.
 telemetry = ["flow_publication/telemetry", "dep:tracing-subscriber"]
 
 [dependencies]
@@ -21,16 +21,16 @@ encoding_rs = "0.8"
 percent-encoding = "2"
 flow_publication = { path = "../../crates/flow_publication", features = ["render", "epub", "web-html", "mediawiki-html"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 url = "2.5"
 web-time = "1"
 winit = "0.30.13"
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["env-filter", "fmt", "registry", "std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = "0.17.2"
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
 webbrowser = "1"
-tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["env-filter", "fmt", "registry", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEvent"] }
@@ -38,7 +38,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSEven
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
 wasm-bindgen = "=0.2.129"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlInputElement", "CanvasRenderingContext2d", "ImageData"] }
 
 [dev-dependencies]
 tempfile = "3"

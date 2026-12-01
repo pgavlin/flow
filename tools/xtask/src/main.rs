@@ -17,7 +17,7 @@ use std::{
 
 const HELP: &str = "\
 Usage: cargo lint [--all]
-       cargo build-web [--dev]
+       cargo build-web [--dev] [--telemetry]
        cargo perf [--accept]
        cargo perf --compare <before> <after>
 
@@ -33,6 +33,7 @@ perf: run timing and allocation benchmarks and report against the baseline.
       Capture requires cargo-criterion; see docs/performance.md.
 
 build-web: assemble the browser demo (release by default; --dev for debug).
+           --telemetry exports existing phase spans to the demo trace collector.
            Requires the wasm32-unknown-unknown target, WASM-capable clang/LLVM,
            and the matching wasm-bindgen CLI; see examples/reader/README.md.
 ";
@@ -41,7 +42,7 @@ build-web: assemble the browser demo (release by default; --dev for debug).
 enum Mode {
     Help,
     Lint { all: bool },
-    BuildWeb { dev: bool },
+    BuildWeb { dev: bool, telemetry: bool },
     PerfCompare { before: PathBuf, after: PathBuf },
     Perf { accept: bool },
 }
@@ -57,8 +58,18 @@ fn parse_args(args: &[String]) -> Result<Mode, Failure> {
         ["perf", "--accept"] => Ok(Mode::Perf { accept: true }),
         ["lint"] => Ok(Mode::Lint { all: false }),
         ["lint", "--all"] => Ok(Mode::Lint { all: true }),
-        ["build-web"] => Ok(Mode::BuildWeb { dev: false }),
-        ["build-web", "--dev"] => Ok(Mode::BuildWeb { dev: true }),
+        ["build-web", flags @ ..]
+            if flags
+                .iter()
+                .all(|flag| matches!(*flag, "--dev" | "--telemetry"))
+                && flags.iter().filter(|flag| **flag == "--dev").count() <= 1
+                && flags.iter().filter(|flag| **flag == "--telemetry").count() <= 1 =>
+        {
+            Ok(Mode::BuildWeb {
+                dev: flags.contains(&"--dev"),
+                telemetry: flags.contains(&"--telemetry"),
+            })
+        }
         ["lint" | "build-web" | "perf", "--help" | "-h"] => Ok(Mode::Help),
         ["perf", "--compare", before, after]
             if !before.starts_with('-') && !after.starts_with('-') =>
@@ -383,7 +394,7 @@ fn run() -> Result<(), Failure> {
             }
             eprintln!("\nLint checks passed.");
         }
-        Mode::BuildWeb { dev } => web::build(&root, dev)?,
+        Mode::BuildWeb { dev, telemetry } => web::build(&root, dev, telemetry)?,
         Mode::Perf { accept } => perf_run::run(&root, accept)?,
         Mode::PerfCompare { before, after } => print!("{}", perf_run::compare(&before, &after)?),
         Mode::Help => unreachable!(),
@@ -418,12 +429,32 @@ mod tests {
         );
         assert_eq!(
             parse_args(&args(&["build-web"])).unwrap(),
-            Mode::BuildWeb { dev: false }
+            Mode::BuildWeb {
+                dev: false,
+                telemetry: false
+            }
         );
         assert_eq!(
             parse_args(&args(&["build-web", "--dev"])).unwrap(),
-            Mode::BuildWeb { dev: true }
+            Mode::BuildWeb {
+                dev: true,
+                telemetry: false
+            }
         );
+        for flags in [
+            vec!["build-web", "--telemetry"],
+            vec!["build-web", "--dev", "--telemetry"],
+            vec!["build-web", "--telemetry", "--dev"],
+        ] {
+            assert_eq!(
+                parse_args(&args(&flags)).unwrap(),
+                Mode::BuildWeb {
+                    dev: flags.contains(&"--dev"),
+                    telemetry: true
+                }
+            );
+        }
+        assert!(parse_args(&args(&["build-web", "--telemetry", "--telemetry"])).is_err());
         assert_eq!(
             parse_args(&args(&["perf", "--compare", "before.jsonl", "after.jsonl"])).unwrap(),
             Mode::PerfCompare {

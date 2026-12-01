@@ -87,16 +87,26 @@ cargo install --locked wasm-bindgen-cli --version 0.2.129
 # For nonstandard LLVM installations, set the archiver explicitly:
 # export AR_wasm32_unknown_unknown="$(brew --prefix llvm)/bin/llvm-ar"
 cargo build-web                         # optimized; --dev for faster builds
-python3 -m http.server 8080 --directory examples/reader/target/web
+python3 examples/reader/serve.py
+# To collect existing phase spans from a phone instead:
+# cargo build-web --telemetry
+# python3 examples/reader/serve.py --bind <tailnet-ip> --trace-file /tmp/flow-phone-trace.jsonl
 ```
 
 On macOS, Apple's system archiver can silently drop WebAssembly object files.
 The build command selects LLVM's archiver unless an `AR` override is set, and
 rejects generated bindings with unresolved native imports from `env`.
 
-Open <http://localhost:8080>. Use Open, Back, previous/next, and text-size buttons;
-the focused canvas also accepts the desktop keys. Touch drag scrolls in continuous
-mode; a horizontal or vertical swipe turns one page in paginated mode. Horizontal
+Open <http://localhost:8080>. **SVG demo** loads a bundled vector document; tap
+its diagram to inspect it, then pinch/double-tap to zoom and drag to pan.
+Use Open, Back, previous/next, and text-size buttons;
+the focused canvas also accepts the desktop keys. In the browser, continuous mode
+uses a native DOM scroll container for vertical scrolling, including the browser's
+momentum and touch-to-stop behavior. Flow still owns document geometry and reading
+position. A bounded overscanned document strip moves with native scrolling and is
+refilled near its edges; a separate viewport-sized surface handles input and lightbox
+presentation. Desktop/native touch handling is unchanged.
+A horizontal or vertical swipe turns one page in paginated mode. Horizontal
 swipes starting in a wide table/code block scroll that content instead, even at
 its limits. Split fragments share their horizontal offset across pages. Tap follows
 links. Unlinked images open a modal lightbox. For linked images, right-click,

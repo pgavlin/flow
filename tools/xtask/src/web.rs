@@ -113,7 +113,7 @@ with `brew install llvm` or set AR_wasm32_unknown_unknown to llvm-ar"
     })
 }
 
-pub(super) fn build(root: &Path, dev: bool) -> Result<(), Failure> {
+pub(super) fn build(root: &Path, dev: bool, telemetry: bool) -> Result<(), Failure> {
     let version = Command::new(Tool::WasmBindgen.executable())
         .arg("--version")
         .output()
@@ -135,6 +135,9 @@ pub(super) fn build(root: &Path, dev: bool) -> Result<(), Failure> {
     eprintln!("\n==> {}", compile.label);
     let mut command = Command::new(compile.tool.executable());
     command.current_dir(root).args(&compile.args);
+    if telemetry {
+        command.args(["--features", "telemetry"]);
+    }
     configure_archiver(&mut command)?;
     super::run_command(&mut command, compile.label)?;
     fs::create_dir_all(root.join(OUTPUT).join("pkg")).map_err(|error| Failure {
@@ -150,21 +153,119 @@ pub(super) fn build(root: &Path, dev: bool) -> Result<(), Failure> {
             }
         })?;
     unresolved_imports(&bindings)?;
-    fs::copy(
-        root.join("examples/reader/index.html"),
-        root.join(OUTPUT).join("index.html"),
-    )
-    .map_err(|error| Failure {
+    publish_assets(root, &bindings).map_err(|error| Failure {
         code: 1,
-        message: format!("could not copy reader HTML: {error}"),
+        message: format!("could not publish reader assets: {error}"),
     })?;
-    eprintln!("\nServe with: python3 -m http.server 8080 --directory {OUTPUT}");
+    eprintln!("\nServe with: python3 examples/reader/serve.py");
     Ok(())
+}
+
+// A cache key, not an authenticity/security hash. Include bindings, WASM, and
+// scroll policy so each entry page refers to one immutable frontend asset set.
+const SCROLL_SYNC: &str = include_str!("../../../examples/reader/scroll-sync.mjs");
+
+fn asset_version(bindings: &str, wasm: &[u8], scroll_sync: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    bindings.hash(&mut hash);
+    wasm.hash(&mut hash);
+    scroll_sync.hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+fn publish_assets(root: &std::path::Path, bindings: &str) -> std::io::Result<()> {
+    let output = root.join(OUTPUT);
+    let wasm = fs::read(output.join("pkg/flow_demo_reader_bg.wasm"))?;
+    let version = asset_version(bindings, &wasm, SCROLL_SYNC);
+    let assets = output.join("pkg").join(&version);
+    fs::create_dir_all(&assets)?;
+    fs::write(assets.join("flow_demo_reader.js"), bindings)?;
+    fs::write(assets.join("flow_demo_reader_bg.wasm"), wasm)?;
+    // The browser embeds this source as a data URI in its demo document, so
+    // loading/inspection use the engine's normal SVG resource path, not the DOM.
+    fs::write(
+        output.join("svg-demo.svg"),
+        include_bytes!("../../../crates/flow_document/tests/fixtures/svg/static-profile.svg"),
+    )?;
+    fs::write(assets.join("scroll-sync.mjs"), SCROLL_SYNC)?;
+    // Keep previous versions for cached pages/open tabs. Only switch the entry
+    // page after the matching asset set exists; writing also refreshes Last-Modified.
+    let html = fs::read_to_string(root.join("examples/reader/index.html"))?
+        .replace("__FLOW_WEB_BUILD__", &version);
+    let staged = output.join("index.html.tmp");
+    fs::write(&staged, html)?;
+    fs::rename(staged, output.join("index.html"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_version_covers_bindings_wasm_and_scroll_policy() {
+        let first = asset_version("debug", b"wasm", SCROLL_SYNC);
+        assert_eq!(first, asset_version("debug", b"wasm", SCROLL_SYNC));
+        assert_ne!(first, asset_version("release", b"wasm", SCROLL_SYNC));
+        assert_ne!(first, asset_version("debug", b"other wasm", SCROLL_SYNC));
+        assert_ne!(first, asset_version("debug", b"wasm", "changed policy"));
+    }
+
+    #[test]
+    fn publishing_keeps_old_asset_sets_and_switches_the_entry_page() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("flow-web-publish-{}-{nonce}", std::process::id()));
+        let output = root.join(OUTPUT);
+        fs::create_dir_all(output.join("pkg")).unwrap();
+        fs::write(
+            root.join("examples/reader/index.html"),
+            include_str!("../../../examples/reader/index.html"),
+        )
+        .unwrap();
+        fs::write(output.join("pkg/flow_demo_reader_bg.wasm"), b"one").unwrap();
+        publish_assets(&root, "first bindings").unwrap();
+        let first = asset_version("first bindings", b"one", SCROLL_SYNC);
+        fs::write(output.join("pkg/flow_demo_reader_bg.wasm"), b"two").unwrap();
+        publish_assets(&root, "second bindings").unwrap();
+        let second = asset_version("second bindings", b"two", SCROLL_SYNC);
+        let html = fs::read_to_string(output.join("index.html")).unwrap();
+        assert!(html.contains(&second));
+        assert!(!html.contains(&first));
+        assert!(!html.contains("__FLOW_WEB_BUILD__"));
+        assert!(html.contains(&format!("./pkg/{second}/scroll-sync.mjs")));
+        assert_eq!(
+            fs::read_to_string(output.join("pkg").join(&first).join("scroll-sync.mjs")).unwrap(),
+            SCROLL_SYNC
+        );
+        assert_eq!(
+            fs::read_to_string(output.join("pkg").join(&second).join("scroll-sync.mjs")).unwrap(),
+            include_str!("../../../examples/reader/scroll-sync.mjs"),
+        );
+        assert_eq!(
+            fs::read(output.join("svg-demo.svg")).unwrap(),
+            include_bytes!("../../../crates/flow_document/tests/fixtures/svg/static-profile.svg"),
+        );
+        assert_eq!(
+            fs::read(
+                output
+                    .join("pkg")
+                    .join(first)
+                    .join("flow_demo_reader_bg.wasm")
+            )
+            .unwrap(),
+            b"one"
+        );
+        assert_eq!(
+            fs::read_to_string(output.join("pkg").join(second).join("flow_demo_reader.js"))
+                .unwrap(),
+            "second bindings"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn rejects_unresolved_native_imports() {
         for bindings in [
