@@ -227,6 +227,9 @@ impl ReadingSession {
         }
         let namespace = self.namespace(&key);
         let mut viewer = DocumentViewer::new(key.document.as_str(), self.settings.clone());
+        viewer
+            .set_image_resource_context(self.viewer.image_resource_context())
+            .map_err(|_| ReadingSessionError::InvalidResource)?;
         viewer.resize(self.viewer.viewport_size());
         viewer.set_resource_namespace(Some(namespace));
         let document = cached.imported.document;

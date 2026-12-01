@@ -111,7 +111,7 @@ pub struct ReadingSession {
     font_lru: VecDeque<(PublicationHandle, ResourceKey)>,
     failed_fonts: HashSet<(PublicationHandle, ResourceKey)>,
     failed_images: Vec<(DocumentCacheKey, flow_document::viewer::ImageRequest)>,
-    image_metadata: HashMap<(DocumentCacheKey, String), (u32, u32)>,
+    image_metadata: HashMap<(DocumentCacheKey, String), (f32, f32)>,
     image_lru: VecDeque<(DocumentCacheKey, String)>,
     deferred_images: VecDeque<(
         DocumentCacheKey,

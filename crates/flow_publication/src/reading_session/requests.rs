@@ -66,8 +66,13 @@ pub struct ResourceRequest {
 
 pub enum PreparedResource {
     Font(FontResource),
-    ImageMetadata { width: u32, height: u32 },
+    ImageMetadata {
+        width: u32,
+        height: u32,
+    },
     ImagePixels(ImagePixels),
+    /// Encoded source prepared and retained by the engine (including SVG).
+    ImageSource(flow_document::render::EncodedImage),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

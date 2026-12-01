@@ -315,14 +315,19 @@ fn image_geometry_changes_rebind_without_rebuilding_semantics() {
     paint(&mut viewer, 400, 240);
     let (build, _) = viewer.navigation.construction_work();
     let storage = semantic_storage(&viewer);
-    assert!(viewer.provide_image_metadata(ImageRequest::new("image.png", None), 40, 20));
+    assert!(viewer.register_image_metadata(ImageRequest::new("image.png", None), 40, 20));
     paint(&mut viewer, 400, 240);
     assert_eq!(viewer.navigation.construction_work(), (build, 2));
     assert_eq!(semantic_storage(&viewer), storage);
     matches_fresh(&viewer);
-    let mut request = ImageRequest::new("image.png", None);
-    request.desired_width = Some(40);
-    request.desired_height = Some(20);
+    let request = viewer
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            crate::viewer::ViewerEffect::RequestImagePixels(request) => Some(request),
+            _ => None,
+        })
+        .expect("visible pixels requested");
     assert!(viewer.provide_image_pixels(
         request,
         ImagePixels::from_rgba(40, 20, vec![255; 40 * 20 * 4]).unwrap()

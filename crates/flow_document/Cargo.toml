@@ -50,6 +50,9 @@ render = [
     "dep:hashbrown",
     "dep:image",
     "dep:lru",
+    "dep:resvg",
+    "dep:roxmltree",
+    "dep:svgtypes",
     "dep:memmap2",
     "dep:serde_json",
     "dep:skrifa",
@@ -92,6 +95,9 @@ harfrust = { version = "0.13.3", optional = true }
 hashbrown = { version = "0.16", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 lru = { version = "0.16", optional = true }
+resvg = { version = "0.50", optional = true, default-features = false, features = ["text"] }
+roxmltree = { version = "0.21", optional = true }
+svgtypes = { version = "0.16", optional = true }
 memmap2 = { version = "0.9", optional = true }
 serde = { version = "1", optional = true, features = ["derive", "rc"] }
 serde_json = { version = "1", optional = true }

@@ -1149,6 +1149,8 @@ impl FlowBuilder {
             .collect();
 
         Ok(FlowDocument {
+            #[cfg(feature = "render")]
+            runtime_identity: Default::default(),
             text: LogicalText::from_boxed_str(finalized_text.text),
             nodes,
             root: remap[root.index()].expect("validated root is reachable"),

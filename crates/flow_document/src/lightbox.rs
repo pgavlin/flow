@@ -12,9 +12,17 @@ pub struct MediaLightbox {
     pub(crate) transform: MediaTransform,
     pub(crate) pixels: Option<std::sync::Arc<crate::images::ImagePixels>>,
     pub(crate) focus: usize,
+    /// Highest physical-resolution tier already requested during this inspection.
+    pub(crate) requested_axis: u32,
+    pub(crate) source_generation: Option<u64>,
 }
 
 impl MediaLightbox {
+    /// Effective raster currently displayed, independent of intrinsic geometry.
+    pub fn raster_size(&self) -> Option<(u32, u32)> {
+        self.pixels.as_ref().map(|p| (p.width(), p.height()))
+    }
+
     pub fn resource(&self) -> &ImageRequest {
         &self.resource
     }
@@ -72,6 +80,28 @@ impl MediaTransform {
             zoom: 1.0,
             pan: (0.0, 0.0),
         })
+    }
+
+    pub(crate) fn set_intrinsic(&mut self, intrinsic: (f32, f32)) {
+        if intrinsic == self.intrinsic || !positive(intrinsic.0) || !positive(intrinsic.1) {
+            return;
+        }
+        let old = self.rect();
+        self.intrinsic = intrinsic;
+        let new = self.rect();
+        self.pan.0 = if old.2 > 0.0 {
+            (self.pan.0 as f64 * new.2 as f64 / old.2 as f64)
+                .clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        } else {
+            0.0
+        };
+        self.pan.1 = if old.3 > 0.0 {
+            (self.pan.1 as f64 * new.3 as f64 / old.3 as f64)
+                .clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        } else {
+            0.0
+        };
+        self.clamp_pan();
     }
 
     pub fn zoom(&self) -> f32 {

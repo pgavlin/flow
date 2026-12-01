@@ -630,3 +630,167 @@ fn url_fetch_follows_redirects_and_dispatches_final_content_type() {
     assert!(document.text().as_str().contains("Fetched markdown"));
     thread.join().unwrap();
 }
+
+fn first_svg_request(book: &Book) -> (ReadingSession, ResourceRequest) {
+    let mut session = ReadingSession::new(Settings::default());
+    session.set_background_request_limit(0);
+    session.resize((800, 600));
+    for font in crate::demo_fonts() {
+        assert!(session.register_font_resource(font));
+    }
+    let handle = session.register_publication(book.model.clone()).unwrap();
+    session
+        .open_target(handle, book.model.start().unwrap())
+        .unwrap();
+    for _ in 0..16 {
+        for effect in session.take_effects().unwrap() {
+            match effect {
+                SessionEffect::LoadDocument(request) => {
+                    session
+                        .provide_document(request.id, book.document(&request).unwrap())
+                        .unwrap();
+                }
+                SessionEffect::LoadResource(request)
+                    if matches!(request.kind, ResourceKind::ImageMetadata) =>
+                {
+                    return (session, request);
+                }
+                SessionEffect::LoadResource(request) => {
+                    session
+                        .provide_resource(request.id, book.resource(&request).unwrap())
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("SVG metadata was not requested");
+}
+
+#[test]
+fn svg_fixture_uses_engine_sources_without_pixel_host_roundtrips() {
+    let book = Book::from_bytes(
+        "svg.epub",
+        include_bytes!("../../../../crates/flow_document/tests/fixtures/svg/reader.epub").to_vec(),
+        1,
+    )
+    .unwrap();
+    let (mut session, mut request) = first_svg_request(&book);
+    assert!(matches!(
+        request.resource,
+        ResourceReference::Publication(_)
+    ));
+    let source = book.resource(&request).unwrap();
+    let PreparedResource::ImageSource(ref bytes) = source else {
+        panic!("host returns encoded source")
+    };
+    assert_eq!(
+        bytes.0.as_ref(),
+        include_bytes!("../../../../crates/flow_document/tests/fixtures/svg/static-profile.svg")
+    );
+    session.provide_resource(request.id, source).unwrap();
+    let mut pixels = PixelBuffer::new(800, 600, [255; 3]).unwrap();
+    for _ in 0..3 {
+        session
+            .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+            .unwrap();
+        assert!(
+            !session
+                .take_effects()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SessionEffect::LoadResource(_)))
+        );
+    }
+    assert!(
+        pixels
+            .pixels()
+            .chunks_exact(4)
+            .any(|p| p[2] > p[0].saturating_add(40))
+    );
+    request.resource = ResourceReference::Host(format!(
+        "data:image/svg+xml;base64,{}",
+        base64::engine::general_purpose::STANDARD
+            .encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>"#)
+    ));
+    assert!(matches!(
+        book.resource(&request).unwrap(),
+        PreparedResource::ImageSource(_)
+    ));
+    request.revision = PublicationRevision::new("obsolete").unwrap();
+    assert!(book.resource(&request).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn svg_markdown_fixture_loads_adjacent_svg_without_a_window() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/flow_document/tests/fixtures/svg/reader.md");
+    let book = Book::from_path(&path, 1).unwrap();
+    let (_, request) = first_svg_request(&book);
+    assert!(matches!(
+        book.resource(&request).unwrap(),
+        PreparedResource::ImageSource(_)
+    ));
+}
+
+#[test]
+fn svg_lightbox_zoom_requests_a_higher_resolution_publication_variant() {
+    let book = Book::from_bytes(
+        "svg.epub",
+        include_bytes!("../../../../crates/flow_document/tests/fixtures/svg/reader.epub").to_vec(),
+        1,
+    )
+    .unwrap();
+    let mut session = open(&book);
+    let mut pixels = PixelBuffer::new(800, 600, [255; 3]).unwrap();
+    for _ in 0..3 {
+        session
+            .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+            .unwrap();
+        service(&book, &mut session);
+    }
+    let hit = (0..600).step_by(8).any(|y| {
+        (0..800)
+            .step_by(8)
+            .any(|x| session.primary_tap((x as f32, y as f32)))
+    });
+    assert!(hit, "fixture image must open the lightbox");
+    service(&book, &mut session);
+    session
+        .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+        .unwrap();
+    service(&book, &mut session);
+    let geometry = session.viewer().lightbox().unwrap().transform().rect();
+    assert!(session.zoom_media(2.0, (400.0, 300.0)));
+    session
+        .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+        .unwrap();
+    assert!(
+        !session
+            .take_effects()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SessionEffect::LoadResource(_)))
+    );
+    assert_eq!(
+        session.viewer().lightbox().unwrap().raster_size(),
+        Some((2048, 1024))
+    );
+    let zoomed = session.viewer().lightbox().unwrap().transform().rect();
+    assert_eq!(zoomed.2, geometry.2 * 2.0);
+    session
+        .render_into(&mut pixels.surface_mut(), 800, 600, 1.0)
+        .unwrap();
+    assert_eq!(
+        session.viewer().lightbox().unwrap().transform().rect(),
+        zoomed
+    );
+    assert!(
+        !session
+            .take_effects()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SessionEffect::LoadResource(_)))
+    );
+}

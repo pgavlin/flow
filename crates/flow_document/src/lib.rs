@@ -37,6 +37,8 @@ pub mod render;
 #[cfg(feature = "render")]
 pub mod settings;
 #[cfg(feature = "render")]
+pub mod svg;
+#[cfg(feature = "render")]
 #[doc(hidden)]
 pub mod text;
 #[cfg(feature = "render")]

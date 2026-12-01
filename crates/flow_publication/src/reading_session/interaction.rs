@@ -7,6 +7,28 @@ use flow_document::{
 };
 use std::time::Duration;
 
+impl ReadingSession {
+    /// Configure the aggregate image budget shared by foreground/background owners.
+    pub fn set_image_resource_options(
+        &mut self,
+        options: flow_document::render::ImageResourceOptions,
+    ) -> Result<(), flow_document::svg::SvgError> {
+        self.viewer.set_image_resource_options(options.clone())?;
+        if let Some(job) = self
+            .publication_pagination
+            .as_mut()
+            .and_then(|index| index.job.as_mut())
+        {
+            job.viewer.set_image_resource_options(options)?;
+        }
+        Ok(())
+    }
+
+    pub fn image_resource_stats(&self) -> flow_document::render::ImageResourceStats {
+        self.viewer.image_resource_stats()
+    }
+}
+
 macro_rules! viewing_operations {
     ($($name:ident($($argument:ident: $ty:ty),*) -> $result:ty;)+) => {
         impl ReadingSession {

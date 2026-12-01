@@ -453,22 +453,16 @@ impl DocumentViewer {
         self.cancel_pending_interaction();
         self.media_menu = None;
         let pixels = self.renderer.media_pixels(&resource);
-        let mut upgrade = resource.clone();
-        let ratio = (2048.0 / intrinsic.0.max(intrinsic.1)).min(1.0);
-        upgrade.desired_width = Some((intrinsic.0 * ratio).round().max(1.0) as u32);
-        upgrade.desired_height = Some((intrinsic.1 * ratio).round().max(1.0) as u32);
-        if pixels.as_ref().is_none_or(|p| {
-            p.width() < upgrade.desired_width.unwrap()
-                || p.height() < upgrade.desired_height.unwrap()
-        }) {
-            self.effects.push(ViewerEffect::RequestImagePixels(upgrade));
-        }
+        let source_generation = self.renderer.media_source_generation(&resource);
         self.lightbox = Some(crate::lightbox::MediaLightbox {
             resource,
             transform,
             pixels,
             focus: 0,
+            requested_axis: 0,
+            source_generation,
         });
+        self.request_media_resolution(1.0);
         self.request_redraw();
         true
     }
@@ -651,6 +645,15 @@ impl DocumentViewer {
 
     pub fn take_effects(&mut self) -> Vec<ViewerEffect> {
         std::mem::take(&mut self.effects)
+            .into_iter()
+            .filter(|effect| match effect {
+                ViewerEffect::RequestImageMetadata(request)
+                | ViewerEffect::RequestImagePixels(request) => {
+                    self.renderer.accepts_image_response(request)
+                }
+                _ => true,
+            })
+            .collect()
     }
 
     pub fn next_wakeup(&self) -> Option<Duration> {
@@ -702,6 +705,7 @@ impl DocumentViewer {
         {
             return false;
         }
+        self.invalidate_svg_media();
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         true
@@ -711,6 +715,7 @@ impl DocumentViewer {
         if !self.renderer.set_font_resources(resources) {
             return false;
         }
+        self.invalidate_svg_media();
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         true
@@ -718,7 +723,11 @@ impl DocumentViewer {
 
     /// A cache namespace, not a source URL or a loader instruction.
     pub fn set_resource_namespace(&mut self, namespace: Option<String>) {
+        let previous = self.renderer.environment_key();
         self.renderer.set_resource_namespace(namespace);
+        if self.renderer.environment_key() != previous {
+            self.dismiss_media();
+        }
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
     }
@@ -731,6 +740,7 @@ impl DocumentViewer {
         if !self.renderer.register_font_resource(resource) {
             return false;
         }
+        self.invalidate_svg_media();
         self.revisions.layout = self.revisions.layout.wrapping_add(1);
         self.request_redraw();
         true
@@ -762,6 +772,13 @@ impl DocumentViewer {
     /// Replaces the displayed document while recovering a selection from its
     /// logical-text context where possible.
     pub fn replace_document(&mut self, result: Result<FlowDocument, String>) {
+        self.renderer.cancel_image_loads();
+        self.effects.retain(|e| {
+            !matches!(
+                e,
+                ViewerEffect::RequestImageMetadata(_) | ViewerEffect::RequestImagePixels(_)
+            )
+        });
         self.dismiss_media();
         self.overflow = HorizontalOverflowState::default();
         self.overflow_focus_fragment = None;
@@ -870,6 +887,13 @@ impl DocumentViewer {
     }
 
     fn take_session(&mut self) -> ViewerSession {
+        self.renderer.cancel_image_loads();
+        self.effects.retain(|e| {
+            !matches!(
+                e,
+                ViewerEffect::RequestImageMetadata(_) | ViewerEffect::RequestImagePixels(_)
+            )
+        });
         self.dismiss_media();
         ViewerSession {
             document_name: std::mem::take(&mut self.document_name),
@@ -1027,12 +1051,10 @@ impl DocumentViewer {
         height: u32,
         rgba: Vec<u8>,
     ) -> bool {
-        self.provide_image_rgba(
-            ImageRequest::new(url, resource_base.map(str::to_owned)),
-            width,
-            height,
-            rgba,
-        )
+        let Some(pixels) = ImagePixels::from_rgba(width, height, rgba) else {
+            return false;
+        };
+        self.register_image_pixels(url, resource_base, pixels)
     }
 
     pub fn register_image_pixels(
@@ -1044,6 +1066,121 @@ impl DocumentViewer {
         if !self
             .renderer
             .register_image_pixels(url, resource_base, pixels)
+        {
+            return false;
+        }
+        self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        self.request_redraw();
+        true
+    }
+
+    pub fn image_intrinsic_size(&self, request: &ImageRequest) -> Option<(f32, f32)> {
+        self.renderer.media_dimensions(request)
+    }
+
+    pub fn accepts_image_response(&self, request: &ImageRequest) -> bool {
+        self.renderer.accepts_image_response(request)
+    }
+
+    pub fn image_resource_context(&self) -> crate::images::ImageResourceContext {
+        self.renderer.image_resource_context()
+    }
+
+    pub fn image_resource_stats(&self) -> crate::images::ImageResourceStats {
+        self.renderer.image_resource_stats()
+    }
+
+    pub fn set_image_resource_context(
+        &mut self,
+        context: crate::images::ImageResourceContext,
+    ) -> Result<(), crate::svg::SvgError> {
+        self.renderer.set_image_resource_context(context)
+    }
+
+    pub fn set_image_resource_options(
+        &mut self,
+        options: crate::images::ImageResourceOptions,
+    ) -> Result<(), crate::svg::SvgError> {
+        self.renderer.set_image_resource_options(options)?;
+        self.invalidate_svg_media();
+        self.request_redraw();
+        Ok(())
+    }
+
+    pub fn register_svg(
+        &mut self,
+        resource: crate::model::flow::ResourceId,
+        source: &str,
+    ) -> Result<(), crate::svg::SvgError> {
+        let document = self
+            .document
+            .as_ref()
+            .ok_or(crate::svg::SvgError::Invalid)?;
+        self.renderer.register_svg(document, resource, source)?;
+        let identity = &document
+            .get_resource(resource)
+            .ok_or(crate::svg::SvgError::Invalid)?
+            .identity;
+        self.effects.retain(|effect| match effect {
+            ViewerEffect::RequestImageMetadata(r) | ViewerEffect::RequestImagePixels(r) => {
+                &r.url != identity
+            }
+            _ => true,
+        });
+        self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        self.request_redraw();
+        Ok(())
+    }
+
+    pub fn provide_image_intrinsic_metadata(
+        &mut self,
+        request: ImageRequest,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        let previous = self.renderer.layout_revision();
+        if !self
+            .renderer
+            .provide_image_intrinsic_metadata(request, width, height)
+        {
+            return false;
+        }
+        if self.renderer.layout_revision() != previous {
+            self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        }
+        self.request_redraw();
+        true
+    }
+
+    pub fn register_image_intrinsic_metadata(
+        &mut self,
+        request: ImageRequest,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        let previous = self.renderer.layout_revision();
+        if !self
+            .renderer
+            .register_image_intrinsic_metadata(request, width, height)
+        {
+            return false;
+        }
+        if self.renderer.layout_revision() != previous {
+            self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        }
+        self.request_redraw();
+        true
+    }
+
+    pub fn register_image_metadata(
+        &mut self,
+        request: ImageRequest,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if !self
+            .renderer
+            .register_image_metadata(request, width, height)
         {
             return false;
         }
@@ -1073,31 +1210,54 @@ impl DocumentViewer {
         height: u32,
         rgba: Vec<u8>,
     ) -> bool {
+        let previous_layout = self.renderer.layout_revision();
         if !self
             .renderer
             .provide_image_rgba(request, width, height, rgba)
         {
             return false;
         }
-        self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        if self.renderer.layout_revision() != previous_layout {
+            self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        }
         self.request_redraw();
         true
     }
 
     pub fn provide_image_pixels(&mut self, request: ImageRequest, pixels: ImagePixels) -> bool {
+        let previous_layout = self.renderer.layout_revision();
         if !self.renderer.provide_image_pixels(request, pixels) {
             return false;
         }
-        self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        if self.renderer.layout_revision() != previous_layout {
+            self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        }
         self.request_redraw();
         true
     }
 
+    pub fn provide_image_source(
+        &mut self,
+        request: ImageRequest,
+        source: crate::images::EncodedImage,
+    ) -> Result<(), crate::images::ImageSourceError> {
+        let previous = self.renderer.layout_revision();
+        self.renderer.provide_image_source(request, source)?;
+        if self.renderer.layout_revision() != previous {
+            self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        }
+        self.request_redraw();
+        Ok(())
+    }
+
     pub fn provide_image_bytes(&mut self, request: ImageRequest, bytes: &[u8]) -> bool {
+        let previous_layout = self.renderer.layout_revision();
         if !self.renderer.provide_image_bytes(request, bytes) {
             return false;
         }
-        self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        if self.renderer.layout_revision() != previous_layout {
+            self.revisions.layout = self.revisions.layout.wrapping_add(1);
+        }
         self.request_redraw();
         true
     }
@@ -1112,6 +1272,11 @@ impl DocumentViewer {
 
     pub fn retry_image(&mut self, request: &ImageRequest) {
         self.renderer.retry_image(request);
+        if let Some(lightbox) = &mut self.lightbox
+            && lightbox.resource.key() == request.key()
+        {
+            lightbox.requested_axis = 0;
+        }
         if let Some(document) = &self.document {
             self.renderer.discover_image_metadata(document);
         }
@@ -1123,6 +1288,13 @@ impl DocumentViewer {
 
     pub fn trim_image_cache(&mut self) {
         self.renderer.trim_image_cache();
+        if let Some(lightbox) = &mut self.lightbox {
+            lightbox.requested_axis = 0;
+        }
+        if let Some(document) = &self.document {
+            self.renderer.discover_image_metadata(document);
+        }
+        self.collect_image_requests();
         self.request_redraw();
     }
 
@@ -1483,6 +1655,7 @@ impl DocumentViewer {
         self.reading_mode = settings.reading_mode;
         self.renderer.set_settings(settings.into());
         if layout_changed {
+            self.invalidate_svg_media();
             self.invalidate_active_artifacts();
             self.revisions.layout = self.revisions.layout.wrapping_add(1);
         }
@@ -3623,7 +3796,7 @@ mod tests {
         viewer.replace_document(Ok(parse_document("![Sample](sample.png)")));
         assert!(viewer.prepare_continuous_scene(640, 480));
         assert!(viewer.continuous_layout().is_some());
-        assert!(viewer.provide_image_metadata(ImageRequest::new("sample.png", None), 4, 4));
+        assert!(viewer.register_image_metadata(ImageRequest::new("sample.png", None), 4, 4));
         assert!(viewer.continuous_layout().is_none());
         assert!(viewer.prepare_continuous_scene(640, 480));
         viewer.resize((280, 480));

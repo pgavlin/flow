@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="360" viewBox="0 0 720 360">
+  <title>Flow static SVG profile</title>
+  <desc>Three connected stages, a clipped gradient, and overlapping translucent shapes.</desc>
+  <style>
+    .panel { fill: #edf3fc; stroke: #315b85; stroke-width: 2; }
+    .label { font-family: Literata; font-size: 20px; fill: #18324c; text-anchor: middle; }
+    .caption { font-family: Literata; font-size: 15px; fill: #18324c; }
+    .edge { fill: none; stroke: #315b85; stroke-width: 3; marker-end: url(#arrow); }
+  </style>
+  <defs>
+    <linearGradient id="spectrum" x1="0" y1="0" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#2463eb"/>
+      <stop offset="0.5" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#e45b73"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#315b85"/>
+    </marker>
+    <clipPath id="window"><rect x="35" y="175" width="340" height="120" rx="20"/></clipPath>
+  </defs>
+  <rect width="720" height="360" fill="white"/>
+  <text class="caption" x="35" y="30">Retained SVG: CSS, text, markers, gradients, clipping, opacity</text>
+  <rect class="panel" x="35" y="65" width="160" height="65" rx="12"/>
+  <rect class="panel" x="280" y="65" width="160" height="65" rx="12"/>
+  <rect class="panel" x="525" y="65" width="160" height="65" rx="12"/>
+  <text class="label" x="115" y="105">Source</text>
+  <text class="label" x="360" y="105">Prepare</text>
+  <text class="label" x="605" y="105">Rasterize</text>
+  <path class="edge" d="M200 98 H270"/>
+  <path class="edge" d="M445 98 H515"/>
+  <g clip-path="url(#window)">
+    <rect x="15" y="155" width="380" height="160" fill="url(#spectrum)"/>
+    <path d="M15 285 L110 185 L205 285 L300 185 L395 285" fill="none" stroke="white" stroke-width="8"/>
+  </g>
+  <g opacity="0.6">
+    <circle cx="490" cy="235" r="60" fill="#2463eb"/>
+    <circle cx="550" cy="235" r="60" fill="#e45b73"/>
+  </g>
+  <text class="caption" x="35" y="330">Clipped gradient and vector strokes</text>
+  <text class="caption" x="420" y="330">Group opacity (uniform alpha)</text>
+</svg>

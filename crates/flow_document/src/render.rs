@@ -1,4 +1,7 @@
-pub use crate::images::{ImagePixels, ImageRequest};
+pub use crate::images::{
+    EncodedImage, ImagePixels, ImageRequest, ImageResourceContext, ImageResourceOptions,
+    ImageResourceStats, ImageSourceError,
+};
 #[cfg(test)]
 use crate::pagination::{PageMap, paginate};
 pub use crate::text::{FontResource, GlyphPositioning, RasterizationOptions};
@@ -33,6 +36,79 @@ fn image_paint_resource_id(resource: u64, width: u32, height: u32) -> PaintResou
     id[8..12].copy_from_slice(&width.to_le_bytes());
     id[12..].copy_from_slice(&height.to_le_bytes());
     PaintResourceId(id)
+}
+
+/// Draw capped/aspect-rounded rasters in the unchanged presentation rect.
+/// Scratch is one tile; only visible destination pixels are sampled.
+pub(crate) fn paint_image<T: PaintTarget>(
+    surface: &mut T,
+    pixels: &ImagePixels,
+    position: (i32, i32),
+    size: (u32, u32),
+    context: &crate::images::ImageResourceContext,
+) {
+    let (width, height) = size;
+    if (pixels.width(), pixels.height()) == size {
+        surface.blend_pixels_resource(
+            image_paint_resource_id(pixels.resource_id(), width, height),
+            position,
+            width,
+            height,
+            pixels.stride(),
+            pixels.format(),
+            pixels.pixels(),
+        );
+        return;
+    }
+    let bounds = surface.visible_bounds();
+    let left = (position.0 as i64).max(bounds.0 as i64);
+    let top = (position.1 as i64).max(bounds.1 as i64);
+    let right = (position.0 as i64 + width as i64).min(bounds.2 as i64);
+    let bottom = (position.1 as i64 + height as i64).min(bounds.3 as i64);
+    if width == 0 || height == 0 || left >= right || top >= bottom {
+        return;
+    }
+    for y in (top..bottom).step_by(256) {
+        for x in (left..right).step_by(256) {
+            let w = (right - x).min(256) as usize;
+            let h = (bottom - y).min(256) as usize;
+            let lease = context.scratch.reserve(w * h * 4);
+            let mut tile = lease.as_ref().map(|_| vec![0; w * h * 4]);
+            for py in 0..h {
+                for px in 0..w {
+                    let u = ((x + px as i64 - position.0 as i64) as f64 + 0.5) / width as f64;
+                    let v = ((y + py as i64 - position.1 as i64) as f64 + 0.5) / height as f64;
+                    let sx = ((u * pixels.width() as f64) as u32).min(pixels.width() - 1) as usize;
+                    let sy =
+                        ((v * pixels.height() as f64) as u32).min(pixels.height() - 1) as usize;
+                    let offset = sy * pixels.stride() + sx * 4;
+                    let source = &pixels.pixels()[offset..][..4];
+                    if let Some(tile) = &mut tile {
+                        tile[(py * w + px) * 4..][..4].copy_from_slice(source);
+                    } else {
+                        surface.blend_pixels(
+                            ((x + px as i64) as i32, (y + py as i64) as i32),
+                            1,
+                            1,
+                            4,
+                            pixels.format(),
+                            source,
+                        );
+                    }
+                }
+            }
+            if let Some(tile) = tile {
+                surface.blend_pixels(
+                    (x as i32, y as i32),
+                    w as u32,
+                    h as u32,
+                    w * 4,
+                    pixels.format(),
+                    &tile,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(feature = "telemetry")]
@@ -165,6 +241,11 @@ impl Renderer {
             self.fonts.set_rasterization(settings.rasterization());
         }
         self.settings = settings;
+        self.images.get_mut().configure_svg_fonts(
+            self.font_data.clone(),
+            &self.settings.body_fonts,
+            &self.settings.code_fonts,
+        );
     }
 
     /// Replaces a scoped font environment transactionally. Source font family
@@ -223,12 +304,18 @@ impl Renderer {
 
     pub fn set_resource_namespace(&mut self, namespace: Option<String>) {
         if self.images.get_mut().namespace != namespace {
+            self.images.get_mut().cancel_loads();
             self.images.get_mut().namespace = namespace;
             self.update_environment_key();
         }
     }
 
     fn update_environment_key(&mut self) {
+        self.images.get_mut().configure_svg_fonts(
+            self.font_data.clone(),
+            &self.settings.body_fonts,
+            &self.settings.code_fonts,
+        );
         let mut digest = blake3::Hasher::new();
         digest.update(b"flow-layout-environment-v1\0");
         digest.update(&[u8::from(self.interactive_overflow)]);
@@ -293,7 +380,52 @@ impl Renderer {
         true
     }
 
-    pub fn provide_image_metadata(
+    pub fn provide_image_intrinsic_metadata(
+        &mut self,
+        request: ImageRequest,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        if !self.images.borrow().accepts(&request) {
+            return false;
+        }
+        let previous = self.images.borrow_mut().intrinsic_size(&request);
+        if !self
+            .images
+            .borrow_mut()
+            .register_intrinsic_metadata(request.clone(), width, height)
+        {
+            return false;
+        }
+        self.images.borrow_mut().complete_load(&request);
+        if previous != Some((width, height)) {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        }
+        true
+    }
+
+    pub fn register_image_intrinsic_metadata(
+        &mut self,
+        request: ImageRequest,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        let previous = self.images.borrow_mut().intrinsic_size(&request);
+        if !self
+            .images
+            .borrow_mut()
+            .register_intrinsic_metadata(request, width, height)
+        {
+            return false;
+        }
+        if previous != Some((width, height)) {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Register authoritative metadata synchronously (not a host response).
+    pub fn register_image_metadata(
         &mut self,
         request: ImageRequest,
         width: u32,
@@ -306,6 +438,119 @@ impl Renderer {
         {
             return false;
         }
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+        true
+    }
+
+    pub fn accepts_image_response(&self, request: &ImageRequest) -> bool {
+        self.images.borrow().accepts(request)
+    }
+
+    pub(crate) fn cancel_image_loads(&self) {
+        self.images.borrow_mut().cancel_loads();
+    }
+
+    pub fn image_resource_context(&self) -> ImageResourceContext {
+        self.images.borrow().resource_context()
+    }
+
+    /// Attach a shared budget before registering image resources.
+    pub fn set_image_resource_context(
+        &mut self,
+        context: ImageResourceContext,
+    ) -> Result<(), crate::svg::SvgError> {
+        self.images.get_mut().set_resource_context(context)?;
+        self.images.get_mut().configure_svg_fonts(
+            self.font_data.clone(),
+            &self.settings.body_fonts,
+            &self.settings.code_fonts,
+        );
+        Ok(())
+    }
+
+    pub fn image_resource_stats(&self) -> ImageResourceStats {
+        self.images.borrow().resource_stats()
+    }
+
+    pub fn set_image_resource_options(
+        &mut self,
+        options: ImageResourceOptions,
+    ) -> Result<(), crate::svg::SvgError> {
+        self.images.get_mut().set_resource_options(options)?;
+        self.images.get_mut().configure_svg_fonts(
+            self.font_data.clone(),
+            &self.settings.body_fonts,
+            &self.settings.code_fonts,
+        );
+        Ok(())
+    }
+
+    pub fn register_svg(
+        &mut self,
+        document: &FlowDocument,
+        resource: crate::model::flow::ResourceId,
+        source: &str,
+    ) -> Result<(), crate::svg::SvgError> {
+        self.images
+            .get_mut()
+            .enter_document(document.runtime_identity());
+        let resource = document
+            .get_resource(resource)
+            .ok_or(crate::svg::SvgError::Invalid)?;
+        let request = self
+            .images
+            .borrow()
+            .request(&resource.identity, document.resource_base());
+        let changed =
+            self.images
+                .borrow_mut()
+                .register_svg_source(request, Arc::from(source), true)?;
+        if changed {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn media_source_generation(&self, request: &ImageRequest) -> Option<u64> {
+        self.images.borrow().source_generation(request)
+    }
+
+    pub(crate) fn is_svg(&self, request: &ImageRequest) -> bool {
+        self.images.borrow().has_svg(request)
+    }
+
+    pub(crate) fn media_upgrade(&self, request: ImageRequest) -> Option<ImageRequest> {
+        if self.images.borrow().has_svg(&request) {
+            if let (Some(w), Some(h)) = (request.desired_width, request.desired_height) {
+                self.images.borrow_mut().scaled_pixels(&request.key(), w, h);
+            }
+            None
+        } else {
+            Some(self.issue_image_load(request))
+        }
+    }
+
+    pub(crate) fn issue_image_load(&self, request: ImageRequest) -> ImageRequest {
+        self.images.borrow_mut().issue_load(request)
+    }
+
+    pub fn provide_image_metadata(
+        &mut self,
+        request: ImageRequest,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if !self.images.borrow().accepts(&request) {
+            return false;
+        }
+        if !self
+            .images
+            .borrow_mut()
+            .provide_metadata(request.clone(), width, height)
+        {
+            return false;
+        }
+        self.images.borrow_mut().complete_load(&request);
         self.layout_revision = self.layout_revision.wrapping_add(1);
         true
     }
@@ -324,10 +569,17 @@ impl Renderer {
     }
 
     pub fn provide_image_pixels(&mut self, request: ImageRequest, pixels: ImagePixels) -> bool {
-        let Some(dimensions_changed) = self.images.borrow_mut().provide_pixels(request, pixels)
+        if !self.images.borrow().accepts(&request) {
+            return false;
+        }
+        let Some(dimensions_changed) = self
+            .images
+            .borrow_mut()
+            .provide_pixels(request.clone(), pixels)
         else {
             return false;
         };
+        self.images.borrow_mut().complete_load(&request);
         if dimensions_changed {
             self.layout_revision = self.layout_revision.wrapping_add(1);
         }
@@ -335,37 +587,102 @@ impl Renderer {
     }
 
     pub fn provide_image_bytes(&mut self, request: ImageRequest, bytes: &[u8]) -> bool {
-        let Ok(mut image) = image::load_from_memory(bytes) else {
-            return false;
-        };
-        if let (Some(width), Some(height)) = (request.desired_width, request.desired_height)
-            && (image.width(), image.height()) != (width, height)
-        {
-            image = image.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+        self.provide_encoded_image(request, bytes).is_ok()
+    }
+
+    /// Synchronous host-owned registration, distinct from an asynchronous reply.
+    pub fn register_image_source(
+        &mut self,
+        url: &str,
+        base: Option<&str>,
+        source: EncodedImage,
+    ) -> Result<(), ImageSourceError> {
+        let request = self.images.borrow().request(url, base);
+        let request = self.images.borrow_mut().issue_load(request);
+        let result = self.provide_image_source(request.clone(), source);
+        if result.is_err() {
+            self.images.borrow_mut().complete_load(&request);
         }
-        let Some(dimensions_changed) = self
+        result
+    }
+
+    pub fn provide_image_source(
+        &mut self,
+        request: ImageRequest,
+        source: EncodedImage,
+    ) -> Result<(), ImageSourceError> {
+        self.provide_encoded_image(request, &source.0)
+    }
+
+    fn provide_encoded_image(
+        &mut self,
+        request: ImageRequest,
+        bytes: &[u8],
+    ) -> Result<(), ImageSourceError> {
+        if !self.images.borrow().accepts(&request) {
+            return Err(ImageSourceError::StaleResponse);
+        }
+        let options = self.images.borrow().resource_options().clone();
+        if bytes.len() > options.max_encoded_bytes {
+            return Err(ImageSourceError::Limit);
+        }
+        if image::guess_format(bytes).is_err() {
+            if bytes.len() > options.svg.max_source_bytes
+                || bytes.len() > options.max_svg_source_bytes
+            {
+                return Err(ImageSourceError::Limit);
+            }
+            let source = std::str::from_utf8(bytes).map_err(|_| ImageSourceError::Utf8)?;
+            let changed =
+                self.images
+                    .borrow_mut()
+                    .register_svg_source(request, Arc::from(source), false)?;
+            if changed {
+                self.layout_revision = self.layout_revision.wrapping_add(1);
+            }
+            return Ok(());
+        }
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(image::ImageError::IoError)?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(options.source_pixel_bytes as u64);
+        reader.limits(limits);
+        let image = reader.decode()?;
+        let intrinsic = (image.width(), image.height());
+        let previous = self
             .images
             .borrow_mut()
-            .provide_pixels(request, ImagePixels::from(image.to_rgba8()))
-        else {
-            return false;
-        };
-        if dimensions_changed {
+            .measure(&request.url, request.resource_base.as_deref())
+            .map(|m| (m.width, m.height));
+        let pixels = ImagePixels::from(image.to_rgba8());
+        if !self.images.borrow_mut().register(request, pixels) {
+            return Err(ImageSourceError::Limit);
+        }
+        if previous != Some((intrinsic.0 as f32, intrinsic.1 as f32)) {
             self.layout_revision = self.layout_revision.wrapping_add(1);
         }
-        true
+        Ok(())
     }
 
     pub fn fail_image_metadata(&self, request: &ImageRequest) {
+        if !self.images.borrow().accepts(request) {
+            return;
+        }
+        self.images.borrow_mut().complete_load(request);
         self.images.borrow_mut().fail_metadata(request);
     }
 
     pub fn fail_image_pixels(&self, request: &ImageRequest) {
+        if !self.images.borrow().accepts(request) {
+            return;
+        }
+        self.images.borrow_mut().complete_load(request);
         self.images.borrow_mut().fail_pixels(request);
     }
 
     pub fn retry_image(&self, request: &ImageRequest) {
-        self.images.borrow_mut().retry(request);
+        self.images.borrow_mut().pending_retry(request);
     }
 
     pub fn trim_image_cache(&self) {
@@ -373,6 +690,9 @@ impl Renderer {
     }
 
     pub(crate) fn discover_image_metadata(&self, document: &FlowDocument) {
+        self.images
+            .borrow_mut()
+            .enter_document(document.runtime_identity());
         let mut images = self.images.borrow_mut();
         for id in std::iter::successors(Some(document.root()), |id| document.following(*id)) {
             let Some(node) = document.get_node(id) else {
@@ -397,7 +717,8 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn take_image_metadata_requests(&self) -> Vec<ImageRequest> {
+    /// Drain acquisition work; replies must echo the emitted request ticket.
+    pub fn take_image_metadata_requests(&self) -> Vec<ImageRequest> {
         self.images.borrow_mut().take_metadata_requests()
     }
 
@@ -433,17 +754,15 @@ impl Renderer {
     }
 
     pub(crate) fn media_dimensions(&self, request: &ImageRequest) -> Option<(f32, f32)> {
-        self.images
-            .borrow_mut()
-            .measure(&request.url, request.resource_base.as_deref())
-            .map(|m| (m.width, m.height))
+        self.images.borrow_mut().intrinsic_size(request)
     }
 
     pub(crate) fn media_pixels(&self, request: &ImageRequest) -> Option<Arc<ImagePixels>> {
         self.images.borrow_mut().media_pixels(&request.key())
     }
 
-    pub(crate) fn take_image_pixel_requests(&self) -> Vec<ImageRequest> {
+    /// Drain pixel acquisition work not satisfied by retained sources.
+    pub fn take_image_pixel_requests(&self) -> Vec<ImageRequest> {
         self.images.borrow_mut().take_pixel_requests()
     }
 
@@ -489,6 +808,7 @@ impl Renderer {
         settings.regular_gamma = crate::settings::DEFAULT_REGULAR_GAMMA;
         settings.emphasized_gamma = crate::settings::DEFAULT_EMPHASIZED_GAMMA;
         settings.dark_mode = false;
+        settings.media_raster_max_axis = RenderSettings::default().media_raster_max_axis;
 
         settings.theme.light = crate::theme::Palette::light();
         settings.theme.dark = crate::theme::Palette::dark();
@@ -1499,6 +1819,9 @@ impl Renderer {
         document: &FlowDocument,
         width: f32,
     ) -> ComposedDocument {
+        self.images
+            .borrow_mut()
+            .enter_document(document.runtime_identity());
         let _span = crate::telemetry::phase_span!(
             "flow.layout.compose",
             canonical_bytes = document.text().len().as_usize() as u64,
@@ -1896,18 +2219,17 @@ impl Renderer {
         if let layout::AtomicLayoutKind::Image { key, .. } = &object.kind {
             let width = (fragment.width * scale).round().max(1.0) as u32;
             let height = (fragment.height * scale).round().max(1.0) as u32;
-            if let Some(pixels) = self.images.borrow_mut().scaled_pixels(key, width, height) {
-                surface.blend_pixels_resource(
-                    image_paint_resource_id(pixels.resource_id(), width, height),
+            let pixels = self.images.borrow_mut().scaled_pixels(key, width, height);
+            if let Some(pixels) = pixels {
+                paint_image(
+                    surface,
+                    &pixels,
                     (
                         ((x_offset + fragment.x) * scale).round() as i32,
                         (fragment.y * scale).round() as i32,
                     ),
-                    width,
-                    height,
-                    pixels.stride(),
-                    pixels.format(),
-                    pixels.pixels(),
+                    (width, height),
+                    &self.image_resource_context(),
                 );
                 painted = true;
             }
@@ -2243,20 +2565,17 @@ impl Renderer {
                         if let layout::AtomicLayoutKind::Image { key, .. } = &object.kind {
                             let width = (object.width * scale).round().max(1.0) as u32;
                             let height = (object.height * scale).round().max(1.0) as u32;
-                            if let Some(pixels) =
-                                self.images.borrow_mut().scaled_pixels(key, width, height)
-                            {
-                                surface.blend_pixels_resource(
-                                    image_paint_resource_id(pixels.resource_id(), width, height),
+                            let pixels = self.images.borrow_mut().scaled_pixels(key, width, height);
+                            if let Some(pixels) = pixels {
+                                paint_image(
+                                    surface,
+                                    &pixels,
                                     (
                                         ((x_offset + object.x) * scale).round() as i32,
                                         ((y_offset + object.y) * scale).round() as i32,
                                     ),
-                                    width,
-                                    height,
-                                    pixels.stride(),
-                                    pixels.format(),
-                                    pixels.pixels(),
+                                    (width, height),
+                                    &self.image_resource_context(),
                                 );
                                 painted = true;
                             }
@@ -4081,18 +4400,12 @@ mod tests {
             document_path.parent().and_then(Path::to_str),
         );
         let mut renderer = Renderer::new(RenderSettings::default());
-        assert!(
-            renderer.provide_image_bytes(
-                ImageRequest::new(
-                    "images/landscape.png",
-                    document_path
-                        .parent()
-                        .and_then(Path::to_str)
-                        .map(str::to_owned)
-                ),
-                include_bytes!("../tests/fixtures/images/landscape.png"),
-            )
-        );
+        renderer.discover_image_metadata(&document);
+        let request = renderer.take_image_metadata_requests().pop().unwrap();
+        assert!(renderer.provide_image_bytes(
+            request,
+            include_bytes!("../tests/fixtures/images/landscape.png"),
+        ));
         let layout = renderer.prepare_flow_layout(&document, 624.0);
         let image = &layout.blocks[0].atomic_objects[0];
 

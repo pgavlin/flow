@@ -533,3 +533,74 @@ fn invalid_font_failure_and_retry_preserve_the_displayed_document() {
     assert_ne!(session.current_publication(), Some(handle));
     assert!(session.viewer().has_document());
 }
+
+#[test]
+fn trimming_cancels_tickets_and_svg_source_keeps_fractional_metadata() {
+    let mut session = ReadingSession::new(Settings::default());
+    session.set_background_request_limit(0);
+    session.resize((320, 480));
+    let handle = session
+        .register_publication(single_model("svg tickets", false))
+        .unwrap();
+    session.open_target(handle, target("one")).unwrap();
+    let document = pending_document(&mut session);
+    session
+        .provide_document(document.id, import("![figure](cover.svg)"))
+        .unwrap();
+    let old = metadata_request(&mut session);
+    session.trim_image_cache();
+    let effects = session.take_effects().unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e,SessionEffect::CancelRequest(id) if *id == old.id))
+    );
+    let request = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            SessionEffect::LoadResource(request) if request.kind == ResourceKind::ImageMetadata => {
+                Some(request)
+            }
+            _ => None,
+        })
+        .expect("replacement metadata load");
+    assert!(!session.requests.contains_key(&old.id));
+    let source = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10.5" height="5.25"><rect width="10.5" height="5.25" fill="red"/></svg>"#;
+    assert!(matches!(
+        session.provide_resource(
+            old.id,
+            PreparedResource::ImageSource(flow_document::render::EncodedImage(
+                std::sync::Arc::from(source.as_slice())
+            ))
+        ),
+        Err(ReadingSessionError::StaleRequest)
+    ));
+    let mut buffer = PixelBuffer::new(320, 480, [0; 3]).unwrap();
+    session
+        .render_into(&mut buffer.surface_mut(), 320, 480, 1.0)
+        .unwrap();
+    session
+        .provide_resource(
+            request.id,
+            PreparedResource::ImageSource(flow_document::render::EncodedImage(
+                std::sync::Arc::from(source.as_slice()),
+            )),
+        )
+        .unwrap();
+    let active = session.active.as_ref().unwrap().key.clone();
+    assert_eq!(
+        session.image_metadata.get(&(active, "cover.svg".into())),
+        Some(&(10.5, 5.25))
+    );
+    session
+        .render_into(&mut buffer.surface_mut(), 320, 480, 1.0)
+        .unwrap();
+    assert!(buffer.pixels().chunks_exact(4).any(|p| p[0] != p[2]));
+    assert!(
+        !session
+            .take_effects()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SessionEffect::LoadResource(_)))
+    );
+}

@@ -31,6 +31,8 @@ pub struct RenderSettings {
     pub body_fonts: Vec<String>,
     pub code_fonts: Vec<String>,
     pub author_fonts: bool,
+    /// Maximum physical raster axis requested by the media lightbox (0 disables upgrades).
+    pub media_raster_max_axis: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -53,6 +55,7 @@ impl Default for RenderSettings {
             body_fonts: Vec::new(),
             code_fonts: Vec::new(),
             author_fonts: true,
+            media_raster_max_axis: 2048,
         }
     }
 }
@@ -78,6 +81,7 @@ impl RenderSettings {
             value.regular_gamma = DEFAULT_REGULAR_GAMMA;
             value.emphasized_gamma = DEFAULT_EMPHASIZED_GAMMA;
             value.dark_mode = false;
+            value.media_raster_max_axis = 2048;
             value.theme.light = crate::theme::Palette::light();
             value.theme.dark = crate::theme::Palette::dark();
             value

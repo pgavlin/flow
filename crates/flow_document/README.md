@@ -34,6 +34,26 @@ Defaults retain the existing budgets. These are accounting checks, not process-w
 memory limits or interruptible execution quotas. Representation limits and separate
 IR-builder limits (such as table rows, cells, and placement work) still apply.
 
+## SVG image resources
+
+With `render`, SVG bytes use the [static profile](../../docs/svg.md).
+Hosts acquire bytes; the engine prepares vectors using registered fonts and
+retains bounded raster variants for document flow and lightbox zoom.
+
+- Synchronous/headless: `Renderer::register_image_source` accepts `EncodedImage`;
+  `register_svg` binds generated source to a document's `ResourceId`.
+- Asynchronous: drain image requests and echo the emitted `ImageRequest` in
+  `provide_image_*` replies. Tickets are opaque, single-use, and canceled by
+  document changes, retries, and trimming. Constructing a new request is not a reply.
+- Configure `ImageResourceOptions` / `SvgLimits` on the renderer or viewer.
+  `ImageResourceContext` shares aggregate admission budgets across owners;
+  publication sessions share it with background pagination automatically.
+- Source/pixel allocations, including pinned pixel clones, remain charged until
+  released. Prepared trees are bounded by count and complexity, not exact heap
+  bytes. Preparation/font scratch is not a process-wide memory guarantee.
+
+See [resource ownership and lifecycle](../../docs/svg.md).
+
 ## Features
 
 Default features are empty.

@@ -73,10 +73,14 @@ impl DocumentViewer {
             .renderer
             .media_request(&resource.identity, document.resource_base());
         let pixels = self.renderer.media_pixels(&request);
-        let dimensions = image
-            .intrinsic_size
-            .map(|s| (s.width.get(), s.height.get()))
-            .or_else(|| self.renderer.media_dimensions(&request))
+        let dimensions = self
+            .renderer
+            .media_dimensions(&request)
+            .or_else(|| {
+                image
+                    .intrinsic_size
+                    .map(|s| (s.width.get(), s.height.get()))
+            })
             .or_else(|| pixels.map(|p| (p.width() as f32, p.height() as f32)))?;
         Some((request, dimensions))
     }
@@ -245,7 +249,69 @@ impl DocumentViewer {
         true
     }
 
+    pub(super) fn invalidate_svg_media(&mut self) {
+        if let Some(lightbox) = &mut self.lightbox
+            && self.renderer.is_svg(&lightbox.resource)
+        {
+            lightbox.pixels = None;
+            lightbox.requested_axis = 0;
+        }
+    }
+
+    /// Schedule only resolution-tier crossings, never individual pan/zoom events.
+    pub(super) fn request_media_resolution(&mut self, scale: f32) {
+        let cap = self.renderer.settings().media_raster_max_axis;
+        if cap == 0 || !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let Some(lightbox) = &mut self.lightbox else {
+            return;
+        };
+        let (_, _, width, height) = lightbox.transform.rect();
+        let physical_axis = (width.max(height) as f64 * scale as f64)
+            .ceil()
+            .clamp(1.0, cap as f64) as u32;
+        let axis = physical_axis
+            .checked_next_power_of_two()
+            .unwrap_or(cap)
+            .min(cap);
+        if axis <= lightbox.requested_axis {
+            return;
+        }
+        lightbox.requested_axis = axis;
+        let ratio = axis as f64 / width.max(height) as f64;
+        let desired = (
+            (width as f64 * ratio).round().max(1.0) as u32,
+            (height as f64 * ratio).round().max(1.0) as u32,
+        );
+        if lightbox
+            .pixels
+            .as_ref()
+            .is_some_and(|p| p.width() >= desired.0 && p.height() >= desired.1)
+        {
+            return;
+        }
+        let mut request = lightbox.resource.clone();
+        request.desired_width = Some(desired.0);
+        request.desired_height = Some(desired.1);
+        if let Some(request) = self.renderer.media_upgrade(request) {
+            self.effects.push(ViewerEffect::RequestImagePixels(request));
+        }
+    }
+
     pub(super) fn paint_media<T: PaintTarget>(&mut self, surface: &mut T, scale: f32) {
+        if let Some(lightbox) = &mut self.lightbox {
+            if let Some(intrinsic) = self.renderer.media_dimensions(&lightbox.resource) {
+                lightbox.transform.set_intrinsic(intrinsic);
+            }
+            let generation = self.renderer.media_source_generation(&lightbox.resource);
+            if generation != lightbox.source_generation {
+                lightbox.pixels = None;
+                lightbox.requested_axis = 0;
+                lightbox.source_generation = generation;
+            }
+        }
+        self.request_media_resolution(scale);
         let bg = if self.dark_mode {
             [24, 24, 24]
         } else {
@@ -268,35 +334,16 @@ impl DocumentViewer {
             surface.clear(bg);
             if let Some(pixels) = &lightbox.pixels {
                 let (x, y, w, h) = lightbox.transform.rect();
-                // Fixed-size tiles bound scratch independently of zoom and viewport.
-                for top in (0..surface.height()).step_by(256) {
-                    for left in (0..surface.width()).step_by(256) {
-                        let width = (surface.width() - left).min(256);
-                        let height = (surface.height() - top).min(256);
-                        let mut rgba = vec![0; width as usize * height as usize * 4];
-                        for py in 0..height {
-                            for px in 0..width {
-                                let u = (((left + px) as f32 + 0.5) / scale - x) / w;
-                                let v = (((top + py) as f32 + 0.5) / scale - y) / h;
-                                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                                    continue;
-                                }
-                                let sx = ((u * pixels.width() as f32) as usize)
-                                    .min(pixels.width() as usize - 1);
-                                let sy = ((v * pixels.height() as f32) as usize)
-                                    .min(pixels.height() as usize - 1);
-                                let source = &pixels.pixels()[sy * pixels.stride() + sx * 4..][..4];
-                                let target = &mut rgba
-                                    [(py as usize * width as usize + px as usize) * 4..][..4];
-                                target.copy_from_slice(source);
-                                if pixels.format() == crate::pixels::PixelFormat::Bgra8888 {
-                                    target.swap(0, 2);
-                                }
-                            }
-                        }
-                        surface.blend_rgba(left as i32, top as i32, width, height, &rgba);
-                    }
-                }
+                crate::render::paint_image(
+                    surface,
+                    pixels,
+                    ((x * scale).round() as i32, (y * scale).round() as i32),
+                    (
+                        (w * scale).round().max(0.0) as u32,
+                        (h * scale).round().max(0.0) as u32,
+                    ),
+                    &self.renderer.image_resource_context(),
+                );
             } else {
                 self.renderer
                     .overlay_label(surface, "Loading image…", (16.0, 80.0), scale, fg);

@@ -334,6 +334,14 @@ impl FontResource {
         }
     }
 
+    pub(crate) fn backing(&self) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
+        self.data.clone()
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.data.as_ref().as_ref()
+    }
+
     pub(crate) fn digest(&self) -> [u8; 32] {
         self.digest
     }

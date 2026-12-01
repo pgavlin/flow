@@ -5,6 +5,7 @@ use flow_publication::{
     document::{
         formats::{flow_xhtml, markdown, mediawiki_html, web_html},
         model::flow::{Destination, DocumentReference, SourceRetention},
+        render::EncodedImage,
         viewer::{FontResource, ImagePixels},
     },
     formats::epub::EpubPublication,
@@ -420,6 +421,12 @@ impl Book {
             bytes.len() <= MAX_RESOURCE,
             "Resource exceeds the 16 MiB demo limit"
         );
+        if !matches!(request.kind, ResourceKind::Font) && image::guess_format(&bytes).is_err() {
+            // SVG has no reliable magic signature (XML declarations, comments,
+            // and namespace prefixes are all legal). The strict preparer checks
+            // the actual root and rejects non-SVG XML and active content.
+            return Ok(PreparedResource::ImageSource(EncodedImage(bytes)));
+        }
         match request.kind {
             ResourceKind::Font => Ok(PreparedResource::Font(FontResource::from_bytes(bytes))),
             ResourceKind::ImageMetadata => {

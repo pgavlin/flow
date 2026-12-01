@@ -152,7 +152,35 @@ impl ReadingSession {
         Ok(())
     }
 
+    fn discard_obsolete_image_requests(&mut self) {
+        let obsolete: Vec<_> = self
+            .requests
+            .iter()
+            .filter_map(|(id, pending)| match pending {
+                PendingRequest::Resource { kind, images, .. }
+                    if !matches!(kind, ResourceKind::Font)
+                        && !images.iter().any(|request| {
+                            self.viewer.accepts_image_response(request)
+                                || self
+                                    .publication_pagination
+                                    .as_ref()
+                                    .and_then(|index| index.job.as_ref())
+                                    .is_some_and(|job| job.viewer.accepts_image_response(request))
+                        }) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in obsolete {
+            self.requests.remove(&id);
+            self.effects.push(SessionEffect::CancelRequest(id));
+        }
+    }
+
     pub(super) fn collect_viewer_effects(&mut self) -> Result<(), ReadingSessionError> {
+        self.discard_obsolete_image_requests();
         let waiting = std::mem::take(&mut self.deferred_images);
         for (key, image, kind, purpose) in waiting {
             self.request_image(key, image, kind, purpose)?;
@@ -199,6 +227,15 @@ impl ReadingSession {
         kind: ResourceKind,
         purpose: RequestPurpose,
     ) -> Result<(), ReadingSessionError> {
+        if !self.viewer.accepts_image_response(&request)
+            && !self
+                .publication_pagination
+                .as_ref()
+                .and_then(|index| index.job.as_ref())
+                .is_some_and(|job| job.viewer.accepts_image_response(&request))
+        {
+            return Ok(());
+        }
         if request.namespace.as_deref() != Some(self.namespace(&key).as_str()) {
             return Ok(());
         }
@@ -269,6 +306,18 @@ impl ReadingSession {
         let reference = reference.clone();
         let kind = kind.clone();
         let images = images.clone();
+        if !matches!(kind, ResourceKind::Font)
+            && !images.iter().any(|request| {
+                self.viewer.accepts_image_response(request)
+                    || self
+                        .publication_pagination
+                        .as_ref()
+                        .and_then(|index| index.job.as_ref())
+                        .is_some_and(|job| job.viewer.accepts_image_response(request))
+            })
+        {
+            return Err(ReadingSessionError::StaleRequest);
+        }
         match (&kind, resource) {
             (ResourceKind::Font, PreparedResource::Font(resource)) => {
                 let mut probe = DocumentViewer::new("font validation", self.settings.clone());
@@ -294,12 +343,47 @@ impl ReadingSession {
                     return Err(ReadingSessionError::InvalidResource);
                 }
                 for request in images {
-                    self.apply_image_metadata(&key, request, width, height);
+                    self.apply_image_metadata(&key, request, width as f32, height as f32);
+                }
+            }
+            (
+                ResourceKind::ImageMetadata | ResourceKind::ImagePixels { .. },
+                PreparedResource::ImageSource(source),
+            ) => {
+                let mut dimensions = None;
+                for request in images {
+                    if self.active.as_ref().is_some_and(|active| active.key == key)
+                        && self.viewer.accepts_image_response(&request)
+                    {
+                        if !self.viewer.provide_image_bytes(request.clone(), &source.0) {
+                            return Err(ReadingSessionError::InvalidResource);
+                        }
+                        dimensions = self.viewer.image_intrinsic_size(&request);
+                    }
+                    if let Some(job) = self
+                        .publication_pagination
+                        .as_mut()
+                        .and_then(|index| index.job.as_mut())
+                        .filter(|job| job.key == key)
+                        && job.viewer.accepts_image_response(&request)
+                    {
+                        if !job.viewer.provide_image_bytes(request.clone(), &source.0) {
+                            return Err(ReadingSessionError::InvalidResource);
+                        }
+                        dimensions = job.viewer.image_intrinsic_size(&request);
+                    }
+                    if let Some((width, height)) = dimensions {
+                        self.apply_image_metadata(&key, request, width, height);
+                    }
+                }
+                if dimensions.is_none() {
+                    return Err(ReadingSessionError::StaleRequest);
                 }
             }
             (ResourceKind::ImagePixels { .. }, PreparedResource::ImagePixels(pixels)) => {
                 for request in images {
                     if self.active.as_ref().is_some_and(|active| active.key == key)
+                        && self.viewer.accepts_image_response(&request)
                         && !self
                             .viewer
                             .provide_image_pixels(request.clone(), pixels.clone())
@@ -311,6 +395,7 @@ impl ReadingSession {
                         .as_mut()
                         .and_then(|index| index.job.as_mut())
                         .filter(|job| job.key == key)
+                        && job.viewer.accepts_image_response(&request)
                         && !job.viewer.provide_image_pixels(request, pixels.clone())
                     {
                         return Err(ReadingSessionError::InvalidResource);
@@ -320,6 +405,7 @@ impl ReadingSession {
             _ => return Err(ReadingSessionError::ResponseMismatch),
         }
         self.requests.remove(&id);
+        self.discard_obsolete_image_requests();
         self.drive_navigation()?;
         self.advance_pagination()?;
         self.trim_fonts();
@@ -330,8 +416,8 @@ impl ReadingSession {
         &mut self,
         key: &DocumentCacheKey,
         request: ImageRequest,
-        width: u32,
-        height: u32,
+        width: f32,
+        height: f32,
     ) {
         let identity = (key.clone(), request.url.clone());
         let changed = self
@@ -347,8 +433,13 @@ impl ReadingSession {
                 break;
             }
         }
-        self.viewer
-            .provide_image_metadata(request.clone(), width, height);
+        if self.viewer.accepts_image_response(&request) {
+            self.viewer
+                .provide_image_intrinsic_metadata(request.clone(), width, height);
+        } else {
+            self.viewer
+                .register_image_intrinsic_metadata(request.clone(), width, height);
+        }
         if let Some(job) = self
             .publication_pagination
             .as_mut()
@@ -356,7 +447,13 @@ impl ReadingSession {
             .filter(|job| &job.key == key)
         {
             job.waiting_metadata.remove(&request.url);
-            job.viewer.provide_image_metadata(request, width, height);
+            if job.viewer.accepts_image_response(&request) {
+                job.viewer
+                    .provide_image_intrinsic_metadata(request, width, height);
+            } else {
+                job.viewer
+                    .register_image_intrinsic_metadata(request, width, height);
+            }
         }
         if changed {
             self.invalidate_document_page_counts(key);
@@ -387,10 +484,12 @@ impl ReadingSession {
                         .as_mut()
                         .and_then(|index| index.job.as_mut())
                     {
-                        job.viewer.provide_image_metadata(request, width, height);
+                        job.viewer
+                            .register_image_intrinsic_metadata(request, width, height);
                     }
                 } else {
-                    self.viewer.provide_image_metadata(request, width, height);
+                    self.viewer
+                        .register_image_intrinsic_metadata(request, width, height);
                 }
             }
         }

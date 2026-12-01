@@ -29,8 +29,11 @@ use std::collections::BTreeMap;
 /// All owning storage is private. Document-local IDs are resolved through checked
 /// queries and cannot be fabricated from raw integers by public callers.
 #[cfg_attr(feature = "render", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FlowDocument {
+    #[cfg(feature = "render")]
+    #[serde(skip)]
+    runtime_identity: std::sync::Arc<()>,
     text: LogicalText,
     nodes: Vec<Node>,
     root: NodeId,
@@ -43,7 +46,28 @@ pub struct FlowDocument {
     origin_spans: Vec<OriginSpan>,
 }
 
+impl std::fmt::Debug for FlowDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowDocument")
+            .field("text", &self.text)
+            .field("nodes", &self.nodes)
+            .field("root", &self.root)
+            .field("anchors", &self.anchors)
+            .field("resource_base", &self.resource_base)
+            .field("resources", &self.resources)
+            .field("source_artifacts", &self.source_artifacts)
+            .field("style_inputs", &self.style_inputs)
+            .field("origins", &self.origins)
+            .field("origin_spans", &self.origin_spans)
+            .finish()
+    }
+}
+
 impl FlowDocument {
+    #[cfg(feature = "render")]
+    pub(crate) fn runtime_identity(&self) -> std::sync::Arc<()> {
+        self.runtime_identity.clone()
+    }
     /// Returns the sole document-root identity.
     pub const fn root(&self) -> NodeId {
         self.root
@@ -256,6 +280,8 @@ mod tests {
 
         fn finish(self, root: NodeId) -> FlowDocument {
             FlowDocument {
+                #[cfg(feature = "render")]
+                runtime_identity: Default::default(),
                 text: LogicalText::from_boxed_str(self.text.into_boxed_str()),
                 nodes: self.nodes,
                 root,

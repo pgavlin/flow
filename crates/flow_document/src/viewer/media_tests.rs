@@ -60,6 +60,16 @@ fn resolution_upgrade_is_bounded_and_failure_retains_pixels() {
         .unwrap();
     assert!(v.lightbox.as_ref().unwrap().pixels.is_some());
     assert_eq!(v.lightbox().unwrap().transform().rect(), transform);
+    v.retry_image(&upgrade);
+    v.request_media_resolution(1.0);
+    let upgrade = v
+        .take_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            ViewerEffect::RequestImagePixels(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
     let (w, h) = (
         upgrade.desired_width.unwrap(),
         upgrade.desired_height.unwrap(),
@@ -176,4 +186,108 @@ fn zoom_painting_is_viewport_bounded_and_underlying_pixels_survive() {
     v.render_into(&mut surface.surface_mut(), 480, 320, 1.0)
         .unwrap();
     assert_eq!(surface.pixels(), before);
+}
+
+fn upgrades(v: &mut DocumentViewer) -> Vec<ImageRequest> {
+    v.take_effects()
+        .into_iter()
+        .filter_map(|e| {
+            if let ViewerEffect::RequestImagePixels(r) = e {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn zoom_requests_resolution_tiers_without_gesture_churn() {
+    let (mut v, mut surface, p) = setup(false, ReadingMode::Continuous);
+    assert!(v.primary_tap(p));
+    let first = upgrades(&mut v);
+    assert_eq!(first.len(), 1);
+    let first = &first[0];
+    assert_eq!(first.desired_width, Some(512));
+    assert_eq!(first.desired_height, Some(410));
+    for _ in 0..5 {
+        v.zoom_media(1.01, (240.0, 160.0));
+        v.pan_media((1.0, 0.0));
+        v.render_into(&mut surface.surface_mut(), 480, 320, 1.0)
+            .unwrap();
+        assert!(upgrades(&mut v).is_empty());
+    }
+    v.zoom_media(2.0, (240.0, 160.0));
+    v.render_into(&mut surface.surface_mut(), 480, 320, 1.0)
+        .unwrap();
+    let requested = upgrades(&mut v);
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].desired_width, Some(1024));
+    assert_eq!(requested[0].key(), first.key());
+    let rect = v.lightbox().unwrap().transform().rect();
+    let dimensions = v.renderer.media_dimensions(first);
+    let r = requested[0].clone();
+    let (w, h) = (r.desired_width.unwrap(), r.desired_height.unwrap());
+    v.provide_image_pixels(
+        r,
+        ImagePixels::from_rgba(w, h, [0, 255, 0, 255].repeat((w * h) as usize)).unwrap(),
+    );
+    v.render_into(&mut surface.surface_mut(), 480, 320, 1.0)
+        .unwrap();
+    assert_eq!(
+        v.lightbox
+            .as_ref()
+            .unwrap()
+            .pixels
+            .as_ref()
+            .unwrap()
+            .width(),
+        1024
+    );
+    assert_eq!(v.lightbox().unwrap().transform().rect(), rect);
+    assert_eq!(v.renderer.media_dimensions(first), dimensions);
+    assert!(upgrades(&mut v).is_empty());
+    v.zoom_media(f32::MAX, (240.0, 160.0));
+    v.render_into(&mut surface.surface_mut(), 480, 320, 1.0)
+        .unwrap();
+    assert_eq!(upgrades(&mut v)[0].desired_width, Some(2048));
+    for _ in 0..5 {
+        v.zoom_media(1.5, (240.0, 160.0));
+        v.render_into(&mut surface.surface_mut(), 480, 320, 1.0)
+            .unwrap();
+        assert!(upgrades(&mut v).is_empty());
+    }
+    v.reset_media();
+    v.request_media_resolution(1.0);
+    assert!(upgrades(&mut v).is_empty());
+}
+
+#[test]
+fn lightbox_resolution_accounts_for_density_host_cap_and_retry() {
+    let (mut v, _, p) = setup(false, ReadingMode::Continuous);
+    v.primary_tap(p);
+    upgrades(&mut v);
+    v.request_media_resolution(2.0);
+    let request = upgrades(&mut v).pop().unwrap();
+    assert_eq!(request.desired_width, Some(1024));
+    v.fail_image_pixels(&request);
+    v.request_media_resolution(2.0);
+    assert!(upgrades(&mut v).is_empty());
+    v.retry_image(&request);
+    v.request_media_resolution(2.0);
+    assert_eq!(upgrades(&mut v).len(), 1);
+    v.dismiss_media();
+    let mut settings = v.renderer.settings().clone();
+    settings.media_raster_max_axis = 700;
+    assert!(v.renderer.settings().layout_equivalent(&settings));
+    assert_eq!(
+        crate::render::Renderer::persistent_layout_digest_for(v.renderer.settings(), &[]),
+        crate::render::Renderer::persistent_layout_digest_for(&settings, &[])
+    );
+    v.renderer.set_settings(settings);
+    v.primary_tap(p);
+    upgrades(&mut v);
+    v.zoom_media(32.0, (240.0, 160.0));
+    v.request_media_resolution(4.0);
+    assert_eq!(upgrades(&mut v)[0].desired_width, Some(700));
 }

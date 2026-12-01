@@ -36,6 +36,28 @@ page, backward to the previous document's last page. The title/status shows the
 current document and its local page count, not a whole-book page number.
 Resizing and changing text size repaginate; changing mode preserves the text anchor.
 
+## SVG images
+
+The reader supplies [static SVG](../../docs/svg.md) bytes through
+`PreparedResource::ImageSource`; the engine owns preparation, explicitly registered
+fonts, retained sources, and bounded raster variants. Metadata and lightbox zoom
+reuse that source without further host pixel requests. Configure policy with
+`ReadingSession::set_image_resource_options` (`ImageResourceOptions` / `SvgLimits`);
+`RenderSettings::media_raster_max_axis` separately caps lightbox request tiers.
+SVGs can be adjacent desktop resources, host-fetched HTTP(S) images, data images,
+or EPUB publication resources. Nested SVG resource acquisition remains prohibited.
+
+Try the [SVG fixtures](../../crates/flow_document/tests/fixtures/svg/README.md):
+
+```sh
+cargo run --locked --manifest-path examples/reader/Cargo.toml -- crates/flow_document/tests/fixtures/svg/reader.epub
+```
+
+The same EPUB can be uploaded to the browser example. The Markdown variant is
+for desktop adjacent-file loading. The lightbox requests higher-resolution rasters as physical presentation size
+crosses resolution tiers, reusing the retained SVG. Requests are bounded by
+`RenderSettings::media_raster_max_axis` and the host's SVG raster/scratch policy.
+
 ## Web (no bundler or JS framework)
 
 Install the Rust target, a clang/LLVM toolchain with WebAssembly support, and the

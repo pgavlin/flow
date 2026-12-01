@@ -27,6 +27,16 @@ pub trait PaintTarget {
 
     fn width(&self) -> u32;
     fn height(&self) -> u32;
+    /// Visible destination bounds in the current local coordinate system.
+    /// Targets translating/clipping nested viewports should override this.
+    fn visible_bounds(&self) -> (i32, i32, i32, i32) {
+        (
+            0,
+            0,
+            self.width().min(i32::MAX as u32) as i32,
+            self.height().min(i32::MAX as u32) as i32,
+        )
+    }
     fn clear(&mut self, color: [u8; 3]);
     fn push_viewport(&mut self, origin: (i32, i32), width: u32, height: u32)
     -> Self::ViewportState;
@@ -619,6 +629,15 @@ impl PaintTarget for PixelSurface<'_> {
 
     fn height(&self) -> u32 {
         PixelSurface::height(self)
+    }
+
+    fn visible_bounds(&self) -> (i32, i32, i32, i32) {
+        (
+            self.clip.0.saturating_sub(self.origin.0),
+            self.clip.1.saturating_sub(self.origin.1),
+            self.clip.2.saturating_sub(self.origin.0),
+            self.clip.3.saturating_sub(self.origin.1),
+        )
     }
 
     fn clear(&mut self, color: [u8; 3]) {

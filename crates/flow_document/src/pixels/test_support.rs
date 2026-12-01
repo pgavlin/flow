@@ -48,6 +48,15 @@ impl PaintTarget for RecordingPaintTarget {
         self.buffer.height()
     }
 
+    fn visible_bounds(&self) -> (i32, i32, i32, i32) {
+        (
+            self.clip.0.saturating_sub(self.origin.0),
+            self.clip.1.saturating_sub(self.origin.1),
+            self.clip.2.saturating_sub(self.origin.0),
+            self.clip.3.saturating_sub(self.origin.1),
+        )
+    }
+
     fn clear(&mut self, color: [u8; 3]) {
         self.commands.push(PaintCommand::Clear(color));
         self.surface().clear(color);
